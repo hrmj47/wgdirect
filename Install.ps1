@@ -139,6 +139,17 @@ public static class WGDirectEnvironment {
     $shortcut.IconLocation = "$env:ProgramFiles\WireGuard\wireguard.exe,0"
     $shortcut.Description = 'Manage direct destinations for the official WireGuard tunnel.'
     $shortcut.Save()
+    $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WGDirect'
+    $uninstaller = Join-Path $target 'Uninstall.ps1'
+    [void](New-Item -Path $uninstallKey -Force)
+    Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayName -Value 'WireGuard Direct Manager'
+    Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value '1.0.1'
+    Set-ItemProperty -LiteralPath $uninstallKey -Name Publisher -Value 'WGDirect'
+    Set-ItemProperty -LiteralPath $uninstallKey -Name InstallLocation -Value $target
+    Set-ItemProperty -LiteralPath $uninstallKey -Name UninstallString -Value ('"' + $windowsPowerShell +
+        '" -NoProfile -ExecutionPolicy Bypass -File "' + $uninstaller + '" -UseUac')
+    [void](New-ItemProperty -LiteralPath $uninstallKey -Name NoModify -Value 1 -PropertyType DWord -Force)
+    [void](New-ItemProperty -LiteralPath $uninstallKey -Name NoRepair -Value 1 -PropertyType DWord -Force)
     Add-Content -LiteralPath $setupLog -Value ('{0:O} Installation completed. Shortcut: {1}' -f [DateTime]::UtcNow,$shortcutPath)
 } catch {
     Add-Content -LiteralPath $setupLog -Value ('{0:O} Installation failed: {1}' -f [DateTime]::UtcNow,$_.Exception.GetBaseException().Message)

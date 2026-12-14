@@ -7,7 +7,7 @@ WGDirect is a Windows desktop utility for sending selected destinations through 
 ## Set up
 
 1. Install the [official WireGuard client](https://www.wireguard.com/install/) on Windows 10 or 11 x64. Import your own profile and activate exactly one full tunnel.
-2. Extract **WGDirect-Windows-x64.zip** to a folder and open **Setup.cmd**. Approve the Windows administrator prompt.
+2. Download and double-click **WGDirect-Setup-x64.exe**. Approve the Windows administrator prompt.
 3. Select the language, check the detected tunnel, and optionally enter one destination per line. Choose a DNS resolver, refresh interval, and whether to run the monitor at startup. Select **Install**.
 4. Open **WireGuard Direct Manager** from your desktop. Use **Destinations** to add, filter, enable, disable, remove, and test entries. Use **Settings** to change the resolver or startup options, view the log, or restore your original tunnel.
 
@@ -32,6 +32,6 @@ powershell.exe -NoProfile -STA -File .\Desktop.ps1 -SmokeTest
 powershell.exe -NoProfile -STA -File .\Desktop.ps1 -Setup -SmokeTest
 ```
 
-The package and SHA-256 checksum are written to `dist`. The GUI smoke checks use sample entries. The command line is also available as `wgdirect`, including `status`, `list`, `add`, `remove`, `on`, `off`, `refresh`, and `restore`.
+The standalone installer, ZIP, and SHA-256 checksums are written to `dist`. The GUI smoke checks use sample entries. To test extraction and both wizard screens from the standalone installer, run `.\dist\WGDirect-Setup-x64.exe --self-test`. The command line is also available as `wgdirect`, including `status`, `list`, `add`, `remove`, `on`, `off`, `refresh`, and `restore`.
 
 Released under the [MIT License](LICENSE).

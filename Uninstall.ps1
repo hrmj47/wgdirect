@@ -1,7 +1,14 @@
-# Run from an administrator PowerShell window.
+[CmdletBinding()]
+param([switch]$UseUac)
+
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Engine.ps1')
-if (-not (Test-Admin)) { throw 'Open PowerShell as Administrator and run Uninstall.ps1 again.' }
+if (-not (Test-Admin)) {
+    if (-not $UseUac) { throw 'Open PowerShell as Administrator and run Uninstall.ps1 again.' }
+    $process = Start-Process $PsExe -Verb RunAs -Wait -PassThru -ArgumentList (
+        '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"')
+    exit $process.ExitCode
+}
 if ($Root -ne (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) WGDirect)) {
     throw 'Run the installed copy of Uninstall.ps1.'
 }
@@ -31,4 +38,6 @@ foreach ($name in 'wgdirect.cmd','WGDirect.ps1','Engine.ps1','Native.cs','Lifecy
     if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
 }
 Remove-Item -LiteralPath (Join-Path $Root 'install-result.json') -ErrorAction SilentlyContinue
+$uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WGDirect'
+if (Test-Path -LiteralPath $uninstallKey) { Remove-Item -LiteralPath $uninstallKey }
 Write-Host "Uninstalled. Original encrypted configuration, logs, and settings are retained at $Root."

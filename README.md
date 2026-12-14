@@ -1,0 +1,37 @@
+# WireGuard Direct Manager
+
+[فارسی](README.fa.md) · [Download for Windows x64](https://github.com/hrmj47/wgdirect/releases/latest)
+
+WGDirect is a Windows desktop utility for sending selected destinations through your physical network while an official WireGuard full tunnel is connected. The interface is available in English and Persian, with right-to-left layout for Persian.
+
+## Set up
+
+1. Install the [official WireGuard client](https://www.wireguard.com/install/) on Windows 10 or 11 x64. Import your own profile and activate exactly one full tunnel.
+2. Extract **WGDirect-Windows-x64.zip** to a folder and open **Setup.cmd**. Approve the Windows administrator prompt.
+3. Select the language, check the detected tunnel, and optionally enter one destination per line. Choose a DNS resolver, refresh interval, and whether to run the monitor at startup. Select **Install**.
+4. Open **WireGuard Direct Manager** from your desktop. Use **Destinations** to add, filter, enable, disable, remove, and test entries. Use **Settings** to change the resolver or startup options, view the log, or restore your original tunnel.
+
+Setup starts with an empty destination list. WireGuard and a working user-owned profile are required. The program uses Windows PowerShell 5.1, WPF, and Windows networking APIs. Each setup or GUI session runs under Windows administrator approval.
+
+## Routing behavior
+
+- Add a hostname, URL, IPv4 or IPv6 address, or CIDR subnet. The monitor resolves domain entries and updates their host routes when the answers change. Add subdomains explicitly or enable optional `www` discovery.
+- IP routing is shared by applications. If several names resolve to the same IP, all traffic routed to that address uses the same path. The test button checks the selected route and performs the relevant TCP probe.
+- A direct route needs a compatible physical route. Privately routed subnets need an existing physical subnet or a verified next hop. Direct IPv6 requires usable physical IPv6 connectivity and corresponding WireGuard defaults.
+- Installing against a supported full tunnel can reconnect WireGuard and split its default routes. This disables the client's strict kill switch. If WireGuard disconnects, Windows can send ordinary traffic through the physical network. [WireGuard routing and firewall notes](https://git.zx2c4.com/wireguard-windows/about/docs/netquirk.md)
+- WGDirect keeps an encrypted backup of the original WireGuard profile under protected `%ProgramData%\WGDirect\backups`. Use **Restore original tunnel** in Settings to restore it. To remove WGDirect, run `Uninstall.ps1` from the installed directory in Windows PowerShell as administrator. The uninstall retains the original backup and logs.
+
+## Build and verify
+
+Run the following in Windows PowerShell from the source folder.
+
+```powershell
+.\Build-Package.ps1
+.\Test-MonitorLock.ps1
+powershell.exe -NoProfile -STA -File .\Desktop.ps1 -SmokeTest
+powershell.exe -NoProfile -STA -File .\Desktop.ps1 -Setup -SmokeTest
+```
+
+The package and SHA-256 checksum are written to `dist`. The GUI smoke checks use sample entries. The command line is also available as `wgdirect`, including `status`, `list`, `add`, `remove`, `on`, `off`, `refresh`, and `restore`.
+
+Released under the [MIT License](LICENSE).

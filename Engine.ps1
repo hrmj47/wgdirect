@@ -1,0 +1,562 @@
+$ErrorActionPreference = 'Stop'
+$script:Root = $PSScriptRoot
+$script:PsExe = "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe"
+$script:WgExe = "$env:ProgramFiles\WireGuard\wg.exe"
+$script:TaskName = 'WGDirect Network Monitor'
+$script:Metric = 7
+$script:ConfigPath = Join-Path $Root 'config.json'
+$script:StatePath = Join-Path $Root 'state.json'
+$script:JournalPath = Join-Path $Root 'owned-routes.json'
+$script:Log = Join-Path $Root 'logs\manager.log'
+$script:PrivatePrefixes = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','100.64.0.0/10','169.254.0.0/16','fc00::/7','fe80::/10')
+
+if (-not ('WGDirect.Native' -as [type])) { Add-Type -Path (Join-Path $Root 'Native.cs') }
+
+function Test-Admin {
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Read-Json($Path, $Default = $null) {
+    if (-not [IO.File]::Exists($Path)) { return $Default }
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            $stream = [IO.File]::Open($Path,'Open','Read',([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+            $reader = New-Object IO.StreamReader($stream,[Text.Encoding]::UTF8)
+            try { $document = ConvertFrom-Json -InputObject $reader.ReadToEnd() }
+            finally { $reader.Dispose() }
+            break
+        } catch [IO.IOException] {
+            if ($attempt -ge 6) { throw }
+            Start-Sleep -Milliseconds (18 * ($attempt + 1))
+        }
+    }
+    if ($document -is [array]) {
+        foreach ($item in $document) { $item }
+    } else { $document }
+}
+
+function Get-Utc($Value) {
+    if (-not $Value) { return [DateTime]::MinValue }
+    if ($Value -is [DateTime]) { return $Value.ToUniversalTime() }
+    [DateTimeOffset]::Parse([string]$Value,[Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+}
+
+function Save-Json($Path, $Value) {
+    $temporary = "$Path.$PID.tmp"
+    [IO.File]::WriteAllText($temporary, (ConvertTo-Json -InputObject $Value -Depth 16), (New-Object Text.UTF8Encoding($false)))
+    try {
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
+                else { [IO.File]::Move($temporary, $Path) }
+                break
+            } catch [IO.IOException] {
+                if ($attempt -ge 6) { throw }
+                Start-Sleep -Milliseconds (18 * ($attempt + 1))
+            }
+        }
+    } finally {
+        if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+    }
+}
+
+function Write-Log([string]$Message) {
+    try {
+        if ([IO.File]::Exists($Log) -and (Get-Item -LiteralPath $Log).Length -gt 1048576) {
+            Move-Item -LiteralPath $Log -Destination "$Log.1" -Force
+        }
+        Add-Content -LiteralPath $Log -Encoding UTF8 -Value ('{0:O} {1}' -f [DateTime]::UtcNow,$Message)
+    } catch { Write-Verbose 'Log file temporarily unavailable.' }
+}
+
+function Invoke-Locked([scriptblock]$Action, [int]$WaitMilliseconds = 20000) {
+    $path = Join-Path $Root 'backups\reconcile.lock'
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    $lock = $null
+    do {
+        try { $lock = [IO.File]::Open($path,'OpenOrCreate','ReadWrite','None') }
+        catch [IO.IOException] {
+            $errorCode = $_.Exception.GetBaseException().HResult -band 0xFFFF
+            if ($errorCode -notin 32,33) { throw }
+            if ($wait.ElapsedMilliseconds -ge $WaitMilliseconds) {
+                throw [TimeoutException]::new('Another route update is still in progress. Try again.')
+            }
+            Start-Sleep -Milliseconds 50
+        }
+    } until ($lock)
+    try { & $Action } finally { $lock.Dispose() }
+}
+
+function New-State {
+    [pscustomobject]@{
+        Dns = @(); Entries = @(); LastRefresh = $null; LastReconcile = $null
+        TunnelActive = $false; Ready = $false; TunnelIndex = 0; Physical = @()
+        RouteCount = 0; LastTransition = $null; LastReason = ''; EndpointStatus = ''
+    }
+}
+
+function Convert-Target([string]$Text) {
+    $textValue = $Text.Trim()
+    if ($textValue.Length -gt 2048 -or $textValue -match '[\x00-\x20\x7f]') { throw 'Use a hostname, an HTTP(S) URL, an IP address or a CIDR.' }
+    $port = 0
+    $scheme = ''
+    if ($textValue -match '^[a-z][a-z0-9+.-]*://') {
+        $uri = $null
+        if (-not [Uri]::TryCreate($textValue,[UriKind]::Absolute,[ref]$uri) -or
+            $uri.Scheme -notin 'http','https' -or $uri.UserInfo) { throw 'Use an HTTP(S) URL without embedded credentials.' }
+        $textValue = $uri.IdnHost.Trim('[',']')
+        $port = $uri.Port
+        $scheme = $uri.Scheme
+    }
+    $parts = $textValue.Split('/')
+    $ip = $null
+    if ($parts.Count -le 2 -and $parts[0] -notmatch '%' -and
+        [Net.IPAddress]::TryParse($parts[0],[ref]$ip) -and
+        ($parts[0] -match ':' -or $parts[0] -eq $ip.ToString())) {
+        $maximum = $ip.GetAddressBytes().Length * 8
+        $bits = $maximum
+        if ($parts.Count -eq 2 -and ($parts[1] -notmatch '^\d{1,3}$' -or
+            -not [int]::TryParse($parts[1],[ref]$bits))) { throw 'Invalid CIDR prefix length.' }
+        if ($bits -lt 2 -or $bits -gt $maximum -or [Net.IPAddress]::IsLoopback($ip) -or
+            $ip.IsIPv4MappedToIPv6 -or $ip.IsIPv6Multicast -or $ip.IsIPv6LinkLocal -or
+            ($maximum -eq 32 -and ($ip.GetAddressBytes()[0] -eq 0 -or $ip.GetAddressBytes()[0] -ge 224))) {
+            throw 'This default, reserved, loopback, or scope-specific destination cannot be managed.'
+        }
+        $ip = [WGDirect.Native]::Network($ip,$bits)
+        if ($ip.Equals([Net.IPAddress]::Any) -or $ip.Equals([Net.IPAddress]::IPv6Any)) {
+            throw 'A subnet starting at the unspecified address cannot be managed.'
+        }
+        $prefix = "$ip/$bits"
+        $value = $prefix
+        if ($bits -eq $maximum) { $value = $ip.ToString() }
+        return [pscustomobject]@{ Key=$value; Kind='IP'; Prefix=$prefix; Port=$port; Scheme=$scheme; Enabled=$true }
+    }
+    if ($textValue -match '^[0-9.]+$' -or $textValue -match '[/\[\]#?@:*]') { throw 'Invalid hostname, IP address, or CIDR.' }
+    try { $name = (New-Object Globalization.IdnMapping).GetAscii($textValue.TrimEnd('.')).ToLowerInvariant() }
+    catch { throw 'Invalid internationalized hostname.' }
+    if ($name.Length -gt 253 -or $name -notmatch '^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$') {
+        throw 'Enter a fully qualified domain name without wildcards.'
+    }
+    [pscustomobject]@{ Key=$name; Kind='Domain'; Prefix=''; Port=$port; Scheme=$scheme; Enabled=$true }
+}
+
+function Get-Topology($Configuration) {
+    $rows = [WGDirect.Native]::Routes()
+    $interfaces = @{}
+    $metrics = @{}
+    $tunnel = @()
+    foreach ($adapter in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ($adapter.OperationalStatus -ne 'Up') { continue }
+        $properties = $adapter.GetIPProperties()
+        $v4 = 0
+        $v6 = 0
+        try { $v4 = $properties.GetIPv4Properties().Index } catch {}
+        try { $v6 = $properties.GetIPv6Properties().Index } catch {}
+        $indices = @($v4,$v6 | Where-Object { $_ -gt 0 } | Select-Object -Unique)
+        if ($adapter.Name -eq $Configuration.Tunnel -and $adapter.Description -like '*WireGuard*') {
+            $tunnel = $indices
+            continue
+        }
+        foreach ($index in $indices) {
+            if (-not [WGDirect.Native]::IsPhysical($index)) { continue }
+            $interfaces[[int]$index] = [pscustomobject]@{
+                Name=$adapter.Name; Id=$adapter.Id; Index=[int]$index
+                Dns=@($properties.DnsAddresses | ForEach-Object ToString)
+            }
+        }
+    }
+    $tunnelRoutes = @($rows | Where-Object { [int]$_.Index -in $tunnel })
+    $ready = ($tunnelRoutes.Prefix -contains '0.0.0.0/1') -and ($tunnelRoutes.Prefix -contains '128.0.0.0/1') -and
+        ($tunnelRoutes.Prefix -notcontains '0.0.0.0/0') -and ($tunnelRoutes.Prefix -notcontains '::/0')
+    $gatewayList = @($rows | Where-Object {
+        $interfaces.ContainsKey([int]$_.Index) -and $_.Length -eq 0 -and $_.Hop -notin '0.0.0.0','::'
+    })
+    # Windows compares route metric plus the address-family interface metric.
+    foreach ($gateway in $gatewayList) {
+        $metricKey = '{0}:{1}' -f $gateway.Index,$gateway.Network.AddressFamily
+        if ($metrics.ContainsKey($metricKey)) { continue }
+        $metric = [WGDirect.Native]::InterfaceMetric($gateway.Index, ($gateway.Network.AddressFamily -eq 'InterNetworkV6'))
+        $metrics[$metricKey] = $metric
+    }
+    $gateways = @($gatewayList | Sort-Object @{Expression={
+        [uint64]$_.Metric + [uint64]$metrics[('{0}:{1}' -f $_.Index,$_.Network.AddressFamily)]
+    }},Index)
+    $physical = @($gateways | ForEach-Object {
+        [pscustomobject]@{ Name=$interfaces[[int]$_.Index].Name; Index=$_.Index; Hop=$_.Hop
+            Family=[string]$_.Network.AddressFamily; Dns=$interfaces[[int]$_.Index].Dns }
+    })
+    [pscustomobject]@{ Rows=$rows; Interfaces=$interfaces; Gateways=$gateways; Physical=$physical
+        Tunnel=$tunnel; TunnelRoutes=$tunnelRoutes; Active=($tunnel.Count -gt 0); Ready=$ready }
+}
+
+function Get-Endpoints($Configuration) {
+    $command = New-Object Diagnostics.ProcessStartInfo
+    $command.FileName = $WgExe
+    $command.Arguments = 'show "' + $Configuration.Tunnel + '" endpoints'
+    $command.UseShellExecute = $false
+    $command.CreateNoWindow = $true
+    $command.RedirectStandardOutput = $true
+    $command.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($command)
+    try {
+        if (-not $process.WaitForExit(1000)) { $process.Kill(); return }
+        if ($process.ExitCode -ne 0) { return }
+        foreach ($line in ($process.StandardOutput.ReadToEnd() -split '\r?\n')) {
+            if ($line -match '\s(?<address>\[[0-9a-fA-F:%]+\]|[0-9.]+):\d+$') {
+                [Net.IPAddress]::Parse(($Matches.address.Trim('[',']') -split '%')[0])
+            }
+        }
+    } finally { $process.Dispose() }
+}
+
+function Test-SameRoute($Left,$Right) {
+    $Left.Prefix -eq $Right.Prefix -and $Left.Index -eq $Right.Index -and
+        $Left.Hop -eq $Right.Hop -and [string]$Left.Luid -eq [string]$Right.Luid
+}
+
+function Find-DirectRoute($Topology,[string]$Prefix,$Endpoints,$VerifiedLan = $null) {
+    $subnet = $Prefix.Split('/')
+    $ip = [Net.IPAddress]::Parse($subnet[0])
+    $bits = [int]$subnet[1]
+    foreach ($endpoint in $Endpoints) {
+        if ([WGDirect.Native]::Contains($ip,$bits,$endpoint)) { return @{ Result='WireGuard endpoint protected' } }
+    }
+    if ($ip.AddressFamily -eq 'InterNetworkV6' -and
+        ($Topology.TunnelRoutes.Prefix -notcontains '::/1' -or $Topology.TunnelRoutes.Prefix -notcontains '8000::/1')) {
+        return @{ Result='IPv6 VPN coverage missing' }
+    }
+    $matching = @($Topology.Rows | Where-Object {
+        $_.Length -gt 0 -and $_.Length -le $bits -and [WGDirect.Native]::Contains($_.Network,$_.Length,$ip) -and
+        $Topology.Interfaces.ContainsKey([int]$_.Index) -and
+        -not ($_.Protocol -eq 3 -and $_.Metric -eq $Metric)
+    } | Sort-Object @{Expression='Length';Descending=$true},Metric,Index)
+    $local = @($matching | Where-Object Protocol -eq 2 | Select-Object -First 1)
+    $physical = $null
+    if ($local.Count) { $physical = $local[0] }
+    else { $physical = $matching | Select-Object -First 1 }
+    if (-not $physical) {
+        $privateDestination = $false
+        foreach ($special in $PrivatePrefixes) {
+            $parts = $special.Split('/')
+            if ([WGDirect.Native]::Contains([Net.IPAddress]::Parse($parts[0]),[int]$parts[1],$ip) -or
+                ($bits -lt [int]$parts[1] -and [WGDirect.Native]::Contains($ip,$bits,[Net.IPAddress]::Parse($parts[0])))) {
+                $privateDestination = $true
+                break
+            }
+        }
+        $familyGateways = @($Topology.Gateways | Where-Object { $_.Network.AddressFamily -eq $ip.AddressFamily })
+        if ($privateDestination) {
+            $known = @($VerifiedLan | Where-Object Prefix -eq $Prefix)
+            foreach ($candidate in $familyGateways) {
+                $adapterId = $Topology.Interfaces[[int]$candidate.Index].Id
+                $saved = $known | Where-Object { $_.InterfaceId -eq $adapterId -and $_.Gateway -eq $candidate.Hop } | Select-Object -First 1
+                if ($saved -and $saved.HardwareAddress -and [WGDirect.Native]::GatewayIdentity($candidate.Index,$candidate.Hop) -eq $saved.HardwareAddress) {
+                    $physical = $candidate
+                    break
+                }
+            }
+            if (-not $physical) { return @{ Result='No verified physical LAN next hop' } }
+        } else { $physical = $familyGateways | Select-Object -First 1 }
+    }
+    if (-not $physical) { return @{ Result='No physical gateway for address family' } }
+    $best = [WGDirect.Native]::Best($ip.ToString())
+    $route = [pscustomobject]@{ Prefix=$Prefix; Index=$physical.Index; Hop=$physical.Hop; Luid=[string]$physical.Luid }
+    if ($best -and $best.Index -eq $physical.Index -and $best.Hop -eq $physical.Hop -and
+        ($best.Prefix -eq $Prefix -or ($physical.Length -gt 0 -and $best.Length -ge $physical.Length -and $best.Length -le $bits))) {
+        return @{ Result='Existing direct route'; Route=$route }
+    }
+    $conflicting = @($Topology.Rows | Where-Object {
+        $_.Prefix -eq $Prefix -and ($_.Index -ne $physical.Index -or $_.Hop -ne $physical.Hop) -and
+        -not ($_.Protocol -eq 3 -and $_.Metric -eq $Metric)
+    })
+    if ($conflicting.Count) { return @{ Result='Conflicting exact route exists' } }
+    $overlap = @($Topology.Rows | Where-Object {
+        $_.Length -gt $bits -and [WGDirect.Native]::Contains($ip,$bits,$_.Network) -and $_.Index -ne $physical.Index
+    })
+    if ($overlap.Count) { return @{ Result='More-specific route overlaps this subnet' } }
+    @{ Result='Candidate'; Route=$route }
+}
+
+function Invoke-Reconcile($Configuration,$State,[string]$Reason) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $topology = Get-Topology $Configuration
+    $owned = @(Read-Json $JournalPath @() | Where-Object { $_ })
+    $wanted = @{}
+    $status = @{}
+    $references = @{}
+    $endpoints = @()
+    if ($Configuration.Enabled -and $topology.Ready -and $topology.Physical.Count) {
+        $endpoints = @(Get-Endpoints $Configuration)
+    }
+    foreach ($entry in @($Configuration.Entries | Where-Object { $_ })) {
+        $records = @()
+        if ($entry.Kind -eq 'Domain') {
+            $minimum = [DateTime]::UtcNow.AddHours(-1)
+            $records = @($State.Dns | Where-Object Key -eq $entry.Key | ForEach-Object Families |
+                Where-Object { (Get-Utc $_.LastGood) -gt $minimum } | ForEach-Object Addresses | Sort-Object -Unique)
+        }
+        $prefixes = @()
+        if ($entry.Kind -eq 'IP') { $prefixes = @($entry.Prefix) }
+        foreach ($record in $records) {
+            $ip = [Net.IPAddress]::Parse($record)
+            $size = $ip.GetAddressBytes().Length * 8
+            try { $prefixes += (Convert-Target "$ip/$size").Prefix } catch {}
+        }
+        $status[$entry.Key] = [pscustomobject]@{ Key=$entry.Key; Routes=@(); Addresses=@($records); State='Unresolved' }
+        if (-not $entry.Enabled) { $status[$entry.Key].State='Disabled'; continue }
+        if (-not $prefixes.Count) { continue }
+        if (-not $Configuration.Enabled) { $status[$entry.Key].State='Global off'; continue }
+        if (-not $topology.Ready) { $status[$entry.Key].State='Tunnel disconnected or defaults not split'; continue }
+        if (-not $endpoints.Count) { $status[$entry.Key].State='Waiting for physical gateway and peer endpoint'; continue }
+        $status[$entry.Key].State='Evaluated'
+        foreach ($prefix in $prefixes) {
+            if (-not $references.ContainsKey($prefix)) {
+                $references[$prefix] = @()
+                $selection = Find-DirectRoute $topology $prefix $endpoints $Configuration.VerifiedLan
+                $wanted[$prefix] = $selection
+            }
+            $references[$prefix] += $entry.Key
+        }
+    }
+    foreach ($old in @($owned)) {
+        $actual = @($topology.Rows | Where-Object { Test-SameRoute $_ $old } | Where-Object { $_.Metric -eq $Metric -and $_.Protocol -eq 3 })
+        $selected = $wanted[$old.Prefix]
+        if ($actual.Count -and $selected -and $selected.Route -and (Test-SameRoute $selected.Route $old)) { continue }
+        if ($actual.Count) {
+            try { [WGDirect.Native]::Change($false,$old.Prefix,$old.Index,$old.Hop,$Metric) }
+            catch { Write-Log "Could not remove $($old.Prefix). $($_.Exception.GetBaseException().Message)"; continue }
+        }
+        $owned = @($owned | Where-Object { -not (Test-SameRoute $_ $old) })
+    }
+    $create = @{}
+    foreach ($prefix in $wanted.Keys) {
+        $selection = $wanted[$prefix]
+        if ($selection.Result -ne 'Candidate') { continue }
+        $route = $selection.Route
+        if (@($owned | Where-Object { Test-SameRoute $_ $route }).Count) { continue }
+        if (@($topology.Rows | Where-Object { Test-SameRoute $_ $route }).Count) {
+            $selection.Result = 'Existing exact route does not win'
+        } else {
+            $owned += $route
+            $create[$prefix] = $route
+        }
+    }
+    # Persist the complete batch before adding its first route so its ownership survives interruption.
+    Save-Json $JournalPath @($owned)
+    $changedJournal = $false
+    foreach ($prefix in @($wanted.Keys | Sort-Object)) {
+        $selected = $wanted[$prefix]
+        $route = $selected.Route
+        $result = $selected.Result
+        if ($route) {
+            $isOwned = @($owned | Where-Object { Test-SameRoute $_ $route }).Count -gt 0
+            if ($create.ContainsKey($prefix)) {
+                try { [WGDirect.Native]::Change($true,$prefix,$route.Index,$route.Hop,$Metric) }
+                catch {
+                    $owned = @($owned | Where-Object { -not (Test-SameRoute $_ $route) })
+                    $isOwned = $false
+                    $changedJournal = $true
+                    $result = 'Route creation failed: ' + $_.Exception.GetBaseException().Message
+                }
+            }
+            if ($isOwned) {
+                $effective = [WGDirect.Native]::Best($prefix.Split('/')[0])
+                $result = 'Managed route not selected'
+                if ($effective -and (Test-SameRoute $effective $route)) { $result='Direct verified' }
+            }
+        }
+        $index = if ($route) { $route.Index } else { $null }
+        $gateway = if ($route) { $route.Hop } else { $null }
+        foreach ($key in $references[$prefix]) {
+            $status[$key].Routes += [pscustomobject]@{ Prefix=$prefix; Status=$result; Interface=$index
+                Gateway=$gateway; References=$references[$prefix].Count; SharedWith=@($references[$prefix] | Where-Object { $_ -ne $key }) }
+        }
+    }
+    if ($changedJournal) { Save-Json $JournalPath @($owned) }
+    $oldCount = $State.RouteCount
+    $transition = $State.TunnelActive -ne $topology.Active -or $State.Ready -ne $topology.Ready
+    $State.Entries = @($Configuration.Entries | ForEach-Object { $status[$_.Key] })
+    $State.TunnelActive = $topology.Active
+    $State.Ready = $topology.Ready
+    $State.TunnelIndex = $topology.Tunnel | Select-Object -First 1
+    $State.Physical = $topology.Physical
+    $State.RouteCount = $owned.Count
+    $State.LastReconcile = [DateTime]::UtcNow.ToString('O')
+    $State.LastReason = $Reason
+    $State.EndpointStatus = if ($endpoints.Count) { 'Peer endpoints checked' } else { 'Peer endpoints not required or unavailable' }
+    if ($transition) { $State.LastTransition = $State.LastReconcile }
+    if ($transition -or $oldCount -ne $owned.Count -or $Reason -notin 'Network event','Fallback timer') {
+        Write-Log ("{0}: tunnel={1} ready={2} global={3} routes={4} elapsed={5}ms" -f
+            $Reason,$topology.Active,$topology.Ready,$Configuration.Enabled,$owned.Count,$watch.ElapsedMilliseconds)
+    }
+    Save-Json $StatePath $State
+}
+
+function Invoke-DnsRefresh([bool]$Force, [string]$Only = '') {
+    $configuration = Read-Json $ConfigPath
+    $state = Read-Json $StatePath (New-State)
+    $now = [DateTime]::UtcNow
+    $index = 0
+    if ($configuration.DnsMode -eq 'Physical') {
+        $topology = Get-Topology $configuration
+        $first = @($topology.Physical | Select-Object -First 1)
+        if (-not $first.Count) { Write-Log 'Physical DNS refresh postponed: no physical default gateway.'; return }
+        $index = $first[0].Index
+    }
+    $requests = @{}
+    foreach ($entry in $configuration.Entries) {
+        if ($entry.Kind -ne 'Domain' -or ($Only -and $Only -ne $entry.Key) -or (-not $Force -and -not $entry.Enabled)) { continue }
+        $cached = $state.Dns | Where-Object Key -eq $entry.Key | Select-Object -First 1
+        if (-not $Force -and $cached -and (Get-Utc $cached.NextAttempt) -gt $now) { continue }
+        $requests[$entry.Key] = @($entry.Key)
+        if ($configuration.DiscoverWww -and -not $entry.Key.StartsWith('www.')) { $requests[$entry.Key] += 'www.' + $entry.Key }
+    }
+    if (-not $requests.Count) { return }
+    $names = @($requests.Values | ForEach-Object { $_ } | Sort-Object -Unique)
+    $answers = @{}
+    foreach ($reply in [WGDirect.Native]::ResolveMany([string[]]$names,$index)) {
+        $answers["$($reply.Name)/$($reply.Type)"] = $reply
+    }
+    Invoke-Locked {
+        $current = Read-Json $ConfigPath
+        if ($current.DnsMode -ne $configuration.DnsMode -or $current.DiscoverWww -ne $configuration.DiscoverWww) { return }
+        if ($index) {
+            $currentGateway = @( (Get-Topology $current).Physical | Select-Object -First 1 )
+            if (-not $currentGateway.Count -or $currentGateway[0].Index -ne $index) { return }
+        }
+        $latest = Read-Json $StatePath (New-State)
+        foreach ($key in $requests.Keys) {
+            if ($key -notin $current.Entries.Key) { continue }
+            $prior = $latest.Dns | Where-Object Key -eq $key | Select-Object -First 1
+            if ($prior -and (Get-Utc $prior.Attempt) -gt $now) { continue }
+            $families = @()
+            $interval = [int]$current.RefreshSeconds
+            foreach ($name in $requests[$key]) {
+                foreach ($type in 1,28) {
+                    $reply = $answers["$name/$type"]
+                    $success = $reply.Status -in 0,9003,9501
+                    $old = @()
+                    if ($prior) { $old = @($prior.Families | Where-Object { $_.Name -eq $name -and $_.Type -eq $type }) }
+                    $addressList = @($reply.Addresses)
+                    $lastGood = $null
+                    if ($success) {
+                        $lastGood = $now.ToString('O')
+                        if ($addressList.Count) { $interval = [Math]::Min($interval,[Math]::Max(60,$reply.Ttl)) }
+                    } elseif ($old.Count -and $old[0].LastGood -and (Get-Utc $old[0].LastGood).AddHours(1) -gt $now) {
+                        $addressList = @($old[0].Addresses)
+                        $lastGood = $old[0].LastGood
+                    }
+                    $families += [pscustomobject]@{ Name=$name; Type=$type; Code=$reply.Status; Ttl=$reply.Ttl
+                        Aliases=@($reply.Aliases); Addresses=$addressList; LastGood=$lastGood; Cached=(-not $success -and $addressList.Count -gt 0) }
+                }
+            }
+            $lastResolved = $null
+            if ($prior) { $lastResolved = $prior.LastResolved }
+            if (@($families | Where-Object { -not $_.Cached -and $_.Addresses.Count }).Count) { $lastResolved = $now.ToString('O') }
+            $record = [pscustomobject]@{ Key=$key; Attempt=$now.ToString('O'); LastResolved=$lastResolved
+                NextAttempt=$now.AddSeconds($interval).ToString('O'); Families=$families
+                Addresses=@($families | ForEach-Object Addresses | Sort-Object -Unique) }
+            $latest.Dns = @($latest.Dns | Where-Object { $_.Key -ne $key -and $_.Key -in $current.Entries.Key }) + @($record)
+        }
+        $latest.LastRefresh = [DateTime]::UtcNow.ToString('O')
+        Invoke-Reconcile $current $latest 'DNS refresh'
+    }
+}
+
+function Start-NetworkMonitor {
+    $workerLock = $null
+    try { $workerLock = [IO.File]::Open((Join-Path $Root 'backups\monitor.lock'),'OpenOrCreate','ReadWrite','None') }
+    catch [IO.IOException] { return }
+    $watcher = $null
+    $dnsWorker = $null
+    try {
+        $watcher = New-Object WGDirect.Native+Watcher
+        $reason = 'Monitor startup'
+        $nextScan = [DateTime]::MinValue
+        $dnsStarted = [DateTime]::MinValue
+        $waitingForLock = $false
+        Write-Log 'Listening for native Windows route and interface notifications.'
+        while ($true) {
+            try {
+                if ($dnsWorker -and ($dnsWorker.HasExited -or $dnsStarted.AddSeconds(100) -lt [DateTime]::UtcNow)) {
+                    if (-not $dnsWorker.HasExited) {
+                        try { $dnsWorker.Kill(); Write-Log 'DNS worker exceeded its time limit.' }
+                        catch { if (-not $dnsWorker.HasExited) { throw } }
+                    }
+                    $dnsWorker.Dispose()
+                    $dnsWorker = $null
+                }
+                $configuration = Read-Json $ConfigPath
+                $status = Read-Json $StatePath (New-State)
+                if ($reason -or [DateTime]::UtcNow -ge $nextScan) {
+                    if (-not $reason) { $reason = 'Fallback timer' }
+                    try {
+                        Invoke-Locked -WaitMilliseconds 0 -Action {
+                            Invoke-Reconcile (Read-Json $ConfigPath) (Read-Json $StatePath (New-State)) $reason
+                        }
+                    } catch [TimeoutException] {
+                        if (-not $waitingForLock) {
+                            Write-Log 'Route update in progress. The monitor will retry reconciliation.'
+                            $waitingForLock = $true
+                        }
+                        Start-Sleep -Milliseconds 500
+                        continue
+                    }
+                    $waitingForLock = $false
+                    $status = Read-Json $StatePath (New-State)
+                    $nextScan = [DateTime]::UtcNow.AddSeconds(25)
+                    $reason = $null
+                }
+                if (-not $dnsWorker -and $configuration.Enabled -and $status.Ready -and
+                    $dnsStarted.AddSeconds(25) -lt [DateTime]::UtcNow) {
+                    $due = @($configuration.Entries | Where-Object { $_.Kind -eq 'Domain' -and $_.Enabled } | Where-Object {
+                        $key = $_.Key
+                        -not @($status.Dns | Where-Object { $_.Key -eq $key -and (Get-Utc $_.NextAttempt) -gt [DateTime]::UtcNow }).Count
+                    })
+                    if ($due.Count) {
+                        $dnsStarted = [DateTime]::UtcNow
+                        $dnsWorker = Start-Process $PsExe -ArgumentList ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+                            (Join-Path $Root 'WGDirect.ps1') + '" refresh-internal') -WindowStyle Hidden -PassThru
+                    }
+                }
+                if ($watcher.Wait(1000)) {
+                    Start-Sleep -Milliseconds 180
+                    while ($watcher.Wait(0)) {}
+                    $reason = 'Network event'
+                }
+            } catch [IO.IOException] {
+                Write-Log 'Monitor will retry a temporary file-sharing error.'
+                $reason = 'File retry'
+                Start-Sleep -Milliseconds 280
+            }
+        }
+    } finally {
+        if ($watcher) { $watcher.Dispose() }
+        if ($dnsWorker) {
+            if (-not $dnsWorker.HasExited) {
+                try { $dnsWorker.Kill() }
+                catch { if (-not $dnsWorker.HasExited) { throw } }
+            }
+            $dnsWorker.Dispose()
+        }
+        $workerLock.Dispose()
+    }
+}
+
+function Set-MonitorStartup([bool]$Enable) {
+    if ($Enable) {
+        $action = New-ScheduledTaskAction -Execute $PsExe -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+            (Join-Path $Root 'WGDirect.ps1') + '" worker')
+        $taskOptions = @{MultipleInstances='IgnoreNew'; AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true
+            StartWhenAvailable=$true; ExecutionTimeLimit=[TimeSpan]::Zero; RestartCount=3; RestartInterval=(New-TimeSpan -Minutes 1)}
+        $settings = New-ScheduledTaskSettingsSet @taskOptions
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings -User SYSTEM -RunLevel Highest -Description 'Reconciles WireGuard Direct Manager exclusions on Windows network changes.' -Force | Out-Null
+        Start-ScheduledTask -TaskName $TaskName
+    } else {
+        if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+            Stop-ScheduledTask -TaskName $TaskName
+            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+        }
+    }
+}

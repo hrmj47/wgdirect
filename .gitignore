@@ -1,0 +1,12 @@
+.serena/
+dist/
+preview/
+logs/
+backups/
+config.json
+state.json
+owned-routes.json
+*-result.json
+*.conf
+*.dpapi
+*.log

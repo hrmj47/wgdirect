@@ -37,7 +37,7 @@ foreach ($match in [regex]::Matches($markup,'x:Name="(\w+)"')) {
     $ui[$name] = $window.FindName($name)
 }
 $script:running = $null
-$script:selectedKey = ''
+$script:selectedKeys = @()
 $script:loadingRows = $false
 $script:needsSettings = $true
 $script:configuration = $null
@@ -47,8 +47,10 @@ function Get-SelectedRoute { $ui.Routes.SelectedItem }
 
 function Update-Buttons {
     $idle = $null -eq $script:running
-    foreach ($name in 'ToggleDirect','RefreshRoutes','AddDestination','SaveSettings','OpenLog','Restore') { $ui[$name].IsEnabled = $idle }
-    foreach ($name in 'ToggleEntry','RemoveEntry','TestEntry') { $ui[$name].IsEnabled = $idle -and $null -ne (Get-SelectedRoute) }
+    foreach ($name in 'ToggleDirect','RefreshRoutes','AddDestination','ImportRoutes','SaveSettings','OpenLog','Restore') { $ui[$name].IsEnabled = $idle }
+    foreach ($name in 'ToggleEntry','RemoveEntry','TestEntry') { $ui[$name].IsEnabled = $idle -and $ui.Routes.SelectedItems.Count -eq 1 }
+    $ui.ExportAll.IsEnabled = $idle -and $script:configuration.Entries.Count -gt 0
+    $ui.ExportSelected.IsEnabled = $idle -and $ui.Routes.SelectedItems.Count -gt 0
     $ui.RescanButton.IsEnabled = $idle
     $ui.InstallButton.IsEnabled = $idle -and ($upgrade -or ($ui.Tunnel.Items.Count -eq 1 -and $ui.Tunnel.SelectedIndex -eq 0))
 }
@@ -91,8 +93,10 @@ function Refresh-View {
     $ui.Summary.Text = "$([char]0x2066)$($cfg.Tunnel)$([char]0x2069)  |  $connection  |  $direct  |  $((T 'Count') -f $snapshot.RouteCount)"
     $ui.ToggleDirect.Content = if ($cfg.Enabled) { T 'ToggleOff' } else { T 'ToggleOn' }
     $filter = $ui.Search.Text.Trim()
+    $statusByKey = @{}
+    foreach ($item in $snapshot.Entries) { $statusByKey[$item.Key] = $item }
     $rows = @(foreach ($entry in $cfg.Entries) {
-        $current = $snapshot.Entries | Where-Object Key -eq $entry.Key | Select-Object -First 1
+        $current = $statusByKey[$entry.Key]
         $addresses = if ($entry.Kind -eq 'IP') { $entry.Prefix } else { $current.Addresses -join ', ' }
         if ($filter -and $entry.Key.IndexOf($filter,[StringComparison]::OrdinalIgnoreCase) -lt 0 -and
             ([string]$addresses).IndexOf($filter,[StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
@@ -107,7 +111,9 @@ function Refresh-View {
     $script:loadingRows=$true
     try {
         $ui.Routes.ItemsSource = $rows
-        $ui.Routes.SelectedItem = $rows | Where-Object Destination -eq $script:selectedKey | Select-Object -First 1
+        foreach ($row in $rows) {
+            if ($row.Destination -in $script:selectedKeys) { [void]$ui.Routes.SelectedItems.Add($row) }
+        }
     } finally { $script:loadingRows=$false }
     if ($script:needsSettings) {
         $ui.Dns.SelectedIndex = if ($cfg.DnsMode -eq 'Physical') { 1 } else { 0 }
@@ -126,7 +132,7 @@ function Set-Language([string]$Code) {
     $window.Title=T 'Title'
     $ui.Heading.Text=if ($Setup) { T 'SetupTitle' } else { T 'Title' }
     foreach ($name in 'RoutesTab','SettingsTab') { $ui[$name].Header=T $name }
-    foreach ($name in 'AddDestination','RefreshRoutes','ToggleEntry','RemoveEntry','TestEntry','SaveSettings','OpenLog','Restore',
+    foreach ($name in 'AddDestination','RefreshRoutes','ImportRoutes','ExportAll','ExportSelected','ToggleEntry','RemoveEntry','TestEntry','SaveSettings','OpenLog','Restore',
         'DestinationLabel','SearchLabel','DnsLabel','IntervalLabel','Startup','DiscoverWww','TunnelLabel','InitialLabel','SetupDirect','InstallButton','RescanButton') {
         $ui[$name].Content=T $name
     }
@@ -190,6 +196,71 @@ function Invoke-Ui([scriptblock]$Action) {
     try { & $Action } catch { $ui.Feedback.Text="$((T 'Failed')) $($_.Exception.GetBaseException().Message)" }
 }
 
+function New-ImportDialog([object[]]$Entries) {
+    $dialog = [Windows.Window]::new()
+    $dialog.Title = T 'ImportRoutes'
+    $dialog.WindowStartupLocation = 'CenterOwner'
+    $dialog.Width = $dialog.MinWidth = 480
+    $dialog.Height = 480
+    $dialog.MinHeight = 320
+    $dialog.FlowDirection = $ui.Layout.FlowDirection
+    $panel = [Windows.Controls.DockPanel]::new()
+    $panel.Margin = [Windows.Thickness]::new(16)
+    $dialog.Content = $panel
+
+    $hint = [Windows.Controls.TextBlock]::new()
+    $hint.Text = T 'ImportHint'
+    $hint.TextWrapping = 'Wrap'
+    $hint.Margin = [Windows.Thickness]::new(0,0,0,10)
+    [Windows.Controls.DockPanel]::SetDock($hint,'Top')
+    [void]$panel.Children.Add($hint)
+    $actions = [Windows.Controls.WrapPanel]::new()
+    [Windows.Controls.DockPanel]::SetDock($actions,'Bottom')
+    [void]$panel.Children.Add($actions)
+    $list = [Windows.Controls.ListBox]::new()
+    $list.SelectionMode = 'Multiple'
+    $list.FlowDirection = 'LeftToRight'
+    $list.DisplayMemberPath = 'Label'
+    $list.SetValue([Windows.Automation.AutomationProperties]::NameProperty,(T 'ImportRoutes'))
+    $list.ItemsSource = @(foreach ($entry in $Entries) {
+        $target = Get-RouteTarget $entry
+        $label = if ($entry.Enabled) { $target } else { "$target  ($((T 'Disabled')))" }
+        [pscustomobject]@{ Label=$label; Entry=$entry }
+    })
+    [void]$panel.Children.Add($list)
+
+    $buttons = @{}
+    foreach ($key in 'ImportSelected','SelectAll','ClearSelection','Cancel') {
+        $button = [Windows.Controls.Button]::new()
+        $button.Content = T $key
+        $button.Margin = [Windows.Thickness]::new(0,10,8,0)
+        $button.Padding = [Windows.Thickness]::new(10,5,10,5)
+        [void]$actions.Children.Add($button)
+        $buttons[$key] = $button
+    }
+    $confirm = $buttons.ImportSelected
+    $confirm.IsDefault = $true
+    $buttons.Cancel.IsCancel = $true
+    $buttons.SelectAll.Add_Click({ $list.SelectAll() }.GetNewClosure())
+    $buttons.ClearSelection.Add_Click({ $list.UnselectAll() }.GetNewClosure())
+    $list.Add_SelectionChanged({ $confirm.IsEnabled = $list.SelectedItems.Count -gt 0 }.GetNewClosure())
+    $confirm.Add_Click({ param($sender) [Windows.Window]::GetWindow($sender).DialogResult = $true })
+    $list.SelectAll()
+    @{ Window=$dialog; List=$list; Confirm=$confirm }
+}
+
+function Export-FromDesktop([object[]]$Entries) {
+    $dialog = [Microsoft.Win32.SaveFileDialog]::new()
+    $dialog.Title = T 'ExportAll'
+    $dialog.Filter = 'WGDirect (*.json)|*.json'
+    $dialog.DefaultExt = '.json'
+    $dialog.FileName = 'WGDirect-routes.json'
+    if ($dialog.ShowDialog($window)) {
+        Save-RouteList $dialog.FileName $Entries
+        $ui.Feedback.Text = (T 'Exported') -f $Entries.Count
+    }
+}
+
 $ui.Language.SelectedIndex = if ($Language -eq 'fa') { 1 } else { 0 }
 $ui.SetupDns.SelectedIndex=0
 if ($Setup) {
@@ -206,13 +277,40 @@ if (-not $Setup -and -not $script:configuration.Entries.Count) { $ui.Feedback.Te
 $ui.Language.Add_SelectionChanged({ Invoke-Ui { Set-Language $ui.Language.SelectedItem.Tag } })
 $ui.Search.Add_TextChanged({ Invoke-Ui { Refresh-View } })
 $ui.Routes.Add_SelectionChanged({
-    if (-not $script:loadingRows) { $script:selectedKey=(Get-SelectedRoute).Destination; Update-Buttons }
+    if (-not $script:loadingRows) {
+        $script:selectedKeys = @($ui.Routes.SelectedItems | ForEach-Object Destination)
+        Update-Buttons
+    }
 })
 $ui.ToggleDirect.Add_Click({ Invoke-Ui {
     $action = if ($script:configuration.Enabled) { 'off' } else { 'on' }
     Start-Command @($action)
 } })
 $ui.RefreshRoutes.Add_Click({ Invoke-Ui { Start-Command @('refresh') } })
+$ui.ImportRoutes.Add_Click({ Invoke-Ui {
+    $dialog = [Microsoft.Win32.OpenFileDialog]::new()
+    $dialog.Title = T 'ImportRoutes'
+    $dialog.Filter = 'WGDirect (*.json;*.txt)|*.json;*.txt'
+    if (-not $dialog.ShowDialog($window)) { return }
+    $preview = New-ImportDialog @(Read-RouteList $dialog.FileName)
+    $preview.Window.Owner = $window
+    if (-not $preview.Window.ShowDialog()) { return }
+    $selected = @($preview.List.SelectedItems | ForEach-Object Entry)
+    $temporary = Join-Path $Root ('backups\import-' + [Guid]::NewGuid().ToString('N') + '.json')
+    try {
+        Save-RouteList $temporary $selected
+        Start-Command @('import',$temporary)
+        $script:running.CleanupPath = $temporary
+    } catch {
+        [IO.File]::Delete($temporary)
+        throw
+    }
+} })
+$ui.ExportAll.Add_Click({ Invoke-Ui { Export-FromDesktop @($script:configuration.Entries) } })
+$ui.ExportSelected.Add_Click({ Invoke-Ui {
+    $keys = @($ui.Routes.SelectedItems | ForEach-Object Destination)
+    Export-FromDesktop @($script:configuration.Entries | Where-Object { $_.Key -in $keys })
+} })
 $ui.AddDestination.Add_Click({ Invoke-Ui {
     if (-not $ui.Destination.Text.Trim()) { throw (T 'InputRequired') }
     [void](Convert-Target $ui.Destination.Text)
@@ -275,11 +373,13 @@ $timer.Add_Tick({ Invoke-Ui {
         $job.Process.Dispose()
         $out=$job.Out.GetAwaiter().GetResult().Trim()
         $err=$job.Err.GetAwaiter().GetResult().Trim()
+        if ($job.CleanupPath) { [IO.File]::Delete($job.CleanupPath) }
         if ($exitCode -eq 0) {
             $ui.Feedback.Text=switch ($job.Kind) {
                 'install' { T 'InstallDone' }
                 'test' { $out }
                 'add' { $ui.Destination.Clear(); T 'Saved' }
+                'import' { T 'Imported' }
                 default { T 'Saved' }
             }
         } else { $ui.Feedback.Text="$((T 'Failed')) $err" }
@@ -321,12 +421,24 @@ if ($SmokeTest) {
             try { $encoder.Save($file) } finally { $file.Dispose() }
         }
         if (-not $Setup) {
+            $preview = New-ImportDialog @($script:configuration.Entries)
+            if ($preview.List.SelectedItems.Count -ne 4) { throw 'Import preview did not select all routes.' }
+            $preview.List.UnselectAll()
+            if ($preview.Confirm.IsEnabled) { throw 'Import preview accepted an empty selection.' }
+            [void]$preview.List.SelectedItems.Add($preview.List.Items[0])
+            if (-not $preview.Confirm.IsEnabled -or $preview.List.SelectedItems.Count -ne 1) { throw 'Import preview did not allow a subset.' }
+            $preview.Window.Close()
             $ui.Search.Text='example.com'
             if ($ui.Routes.Items.Count -ne 1) { throw 'The destination filter did not match the fixture.' }
             $ui.Search.Clear()
             if ($ui.Routes.Items.Count -ne 4 -or -not ($ui.Routes.Items | Where-Object Destination -eq '*.example.net')) {
                 throw 'The destination grid did not show all fixtures, including the wildcard.'
             }
+            [void]$ui.Routes.SelectedItems.Add($ui.Routes.Items[0])
+            [void]$ui.Routes.SelectedItems.Add($ui.Routes.Items[1])
+            Refresh-View
+            if ($ui.Routes.SelectedItems.Count -ne 2 -or -not $ui.ExportSelected.IsEnabled) { throw 'Export selection did not survive refresh.' }
+            $ui.Routes.UnselectAll()
         } elseif ($ui.Tunnel.Items.Count -ne 1 -or -not $ui.InstallButton.IsEnabled) { throw 'Setup did not accept the example tunnel.' }
         Write-Output "$code $($ui.Layout.FlowDirection) $($ui.Heading.Text)"
     }

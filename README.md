@@ -13,6 +13,18 @@ WGDirect is a Windows desktop utility for sending selected destinations through 
 
 Setup starts with an empty destination list. WireGuard and a working user-owned profile are required. The program uses Windows PowerShell 5.1, WPF, and Windows networking APIs. Each setup or GUI session runs under Windows administrator approval.
 
+## Import and export destinations
+
+- Use **Export all** for the full destination list, including entries hidden by search. Select rows with Ctrl or Shift and use **Export selected** for a subset.
+- Use **Import routes** to open a WGDirect JSON export or a UTF-8 `.txt` file with one destination per line. Text entries start enabled and lines beginning with `#` are ignored. The preview lets you import all rows or pick individual ones. Import merges by destination and updates the enabled state of matching entries.
+- JSON exports preserve enabled states, wildcard and subnet rules, and an entered URL's scheme and port. URL paths and query strings are discarded when adding a route. The file contains destination rules only.
+- Static routes reconcile on import. With automatic startup enabled, the monitor resolves new exact domains in the background. **Refresh DNS** requests immediate resolution for all entries.
+
+```powershell
+wgdirect export "C:\Users\YourName\Desktop\routes.json"
+wgdirect import "C:\Users\YourName\Desktop\routes.json"
+```
+
 ## Routing behavior
 
 - Add a hostname, URL, IPv4 or IPv6 address, CIDR subnet, or wildcard such as `*.example.net`. A wildcard matches one or more levels below its suffix. Add the apex `example.net` separately if needed.
@@ -30,6 +42,7 @@ Run the following in Windows PowerShell from the source folder.
 .\Build-Package.ps1
 .\Test-MonitorLock.ps1
 .\Test-WildcardDns.ps1
+.\Test-RouteList.ps1
 powershell.exe -NoProfile -STA -File .\Desktop.ps1 -SmokeTest
 powershell.exe -NoProfile -STA -File .\Desktop.ps1 -Setup -SmokeTest
 ```

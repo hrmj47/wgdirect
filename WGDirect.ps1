@@ -162,6 +162,20 @@ function Invoke-UserAction([string[]]$Tokens) {
     switch ($verb) {
         'status' { Show-Status; return }
         'list' { Show-Entries; return }
+        'import' {
+            if (-not $value) { throw 'Use wgdirect import <file.json or file.txt>.' }
+            $entries = @(Read-RouteList $value)
+            Import-RouteList $entries
+            Write-Host "Imported $($entries.Count) route rules." -ForegroundColor Green
+            return
+        }
+        'export' {
+            if (-not $value) { throw 'Use wgdirect export <file.json>.' }
+            $entries = @((Read-Json $ConfigPath).Entries)
+            Save-RouteList $value $entries
+            Write-Host "Exported $($entries.Count) route rules." -ForegroundColor Green
+            return
+        }
         'test' { Show-Tests $value; return }
         'doctor' { Show-Doctor; return }
         'worker' { Start-NetworkMonitor; return }
@@ -185,7 +199,7 @@ function Invoke-UserAction([string[]]$Tokens) {
             }
         }
         { $_ -in 'on','off' } {}
-        default { throw 'Commands: list, add, remove, enable, disable, on, off, refresh, status, test, doctor, startup, interval, dns, www, restore.' }
+        default { throw 'Commands: list, add, remove, enable, disable, import, export, on, off, refresh, status, test, doctor, startup, interval, dns, www, restore.' }
     }
     $refresh = Invoke-Locked {
         $configuration = Read-Json $ConfigPath
@@ -247,7 +261,7 @@ function Show-Menu {
         '4'='Remove entry'; '5'='Enable or disable individual entry'; '6'='Activate direct routing'
         '7'='Deactivate direct routing'; '8'='Refresh all resolved domain IPs'; '9'='Test connectivity and routing'
         '10'='Configure automatic startup and refresh interval'; '11'='View diagnostics and logs'
-        '12'='Restore original WireGuard configuration'; '0'='Exit'
+        '12'='Restore original WireGuard configuration'; '13'='Import route list'; '14'='Export all routes'; '0'='Exit'
     }
     while ($true) {
         Show-Status
@@ -280,6 +294,8 @@ function Show-Menu {
                         Invoke-UserAction @('restore')
                     }
                 }
+                '13' { Invoke-UserAction @('import',(Read-Host ' Route list path')) }
+                '14' { Invoke-UserAction @('export',(Read-Host ' Export JSON path')) }
                 default { Write-Host ' Choose an option from the menu.' -ForegroundColor Yellow }
             }
         } catch { Write-Host $_.Exception.GetBaseException().Message -ForegroundColor Red }
@@ -290,7 +306,10 @@ function Show-Menu {
 try {
     if ($Command.Count -gt 2) { throw 'Use a single quoted destination or option value.' }
     $mode = if ($Command.Count) { $Command[0].ToLowerInvariant() } else { 'menu' }
-    if ($mode -notin 'list','status','test','doctor' -and -not (Test-Admin)) {
+    if ($mode -eq 'import' -and $Command.Count -eq 2) {
+        $Command[1] = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Command[1])
+    }
+    if ($mode -notin 'list','status','test','doctor','export' -and -not (Test-Admin)) {
         if ($mode -in 'worker','refresh-internal') { throw 'The background command requires an administrator.' }
         $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($Command) -Compress)))
         $scriptPath = $PSCommandPath.Replace("'","''")

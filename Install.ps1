@@ -143,7 +143,7 @@ public static class WGDirectEnvironment {
     $uninstaller = Join-Path $target 'Uninstall.ps1'
     [void](New-Item -Path $uninstallKey -Force)
     Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayName -Value 'WireGuard Direct Manager'
-    Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value '1.1.0'
+    Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value '1.2.0'
     Set-ItemProperty -LiteralPath $uninstallKey -Name Publisher -Value 'WGDirect'
     Set-ItemProperty -LiteralPath $uninstallKey -Name InstallLocation -Value $target
     Set-ItemProperty -LiteralPath $uninstallKey -Name UninstallString -Value ('"' + $windowsPowerShell +

@@ -146,6 +146,73 @@ function Convert-Target([string]$Text) {
     [pscustomobject]@{ Key=$name; Kind='Domain'; Prefix=''; Port=$port; Scheme=$scheme; Enabled=$true }
 }
 
+function Get-RouteTarget($Entry) {
+    if (-not $Entry.Scheme -or -not $Entry.Port) { return $Entry.Key }
+    $address = if ($Entry.Kind -eq 'IP' -and $Entry.Key.Contains(':')) { "[$($Entry.Key)]" } else { $Entry.Key }
+    '{0}://{1}:{2}/' -f $Entry.Scheme,$address,$Entry.Port
+}
+
+function Read-RouteList([string]$Path) {
+    $file = Get-Item -LiteralPath $Path -ErrorAction Stop
+    if ($file.PSIsContainer -or $file.Length -gt 1MB) { throw 'Choose a route list file of at most 1 MB.' }
+    $content = [IO.File]::ReadAllText($file.FullName)
+    if ($file.Extension -ieq '.json') {
+        $document = ConvertFrom-Json -InputObject $content
+        if ($document.format -cne 'wgdirect-routes' -or $document.version -ne 1 -or $document.entries -isnot [array]) {
+            throw 'Unsupported WGDirect route list format.'
+        }
+        $items = $document.entries
+    } elseif ($file.Extension -ieq '.txt') {
+        $items = @($content -split '\r?\n' | ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -and -not $_.StartsWith('#') } |
+            ForEach-Object { [pscustomobject]@{ Target=$_; Enabled=$true } })
+    } else { throw 'Choose a WGDirect JSON file or a plain-text .txt list.' }
+
+    $entries = [ordered]@{}
+    foreach ($item in $items) {
+        if ($item.Target -isnot [string] -or $item.Enabled -isnot [bool]) { throw 'Invalid route list entry.' }
+        $route = Convert-Target $item.Target
+        $route.Enabled = $item.Enabled
+        $entries[$route.Key] = $route
+    }
+    if (-not $entries.Count) { throw 'The route list is empty.' }
+    $entries.Values
+}
+
+function Save-RouteList([string]$Path,[object[]]$Entries) {
+    if ([IO.Path]::GetExtension($Path) -ine '.json') { throw 'Save exported routes as a .json file.' }
+    Save-Json ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)) @{
+        format='wgdirect-routes'; version=1
+        entries=@(foreach ($entry in $Entries) {
+            [ordered]@{ Target=(Get-RouteTarget $entry); Enabled=[bool]$entry.Enabled }
+        })
+    }
+}
+
+function Merge-RouteList($Configuration,[object[]]$Entries) {
+    $byKey = [ordered]@{}
+    foreach ($item in $Configuration.Entries) { $byKey[$item.Key] = $item }
+    foreach ($item in $Entries) {
+        $previous = $byKey[$item.Key]
+        if ($previous -and -not $item.Port -and $previous.Port) {
+            $previous.Enabled = $item.Enabled
+        } else { $byKey[$item.Key] = $item }
+    }
+    $Configuration.Entries = @($byKey.Values)
+}
+
+function Import-RouteList([object[]]$Entries) {
+    $manualRefresh = Invoke-Locked {
+        $configuration = Read-Json $ConfigPath
+        Merge-RouteList $configuration $Entries
+        Save-Json $ConfigPath $configuration
+        Invoke-Reconcile $configuration (Read-Json $StatePath (New-State)) 'Route list import'
+        -not $configuration.Startup
+    }
+    $names = [string[]]@($Entries | Where-Object { $_.Kind -eq 'Domain' -and $_.Enabled } | ForEach-Object Key)
+    if ($manualRefresh -and $names.Count) { Invoke-DnsRefresh $true $names }
+}
+
 function Update-WildcardDns($Configuration,$State,$Observations) {
     $suffixes = @($Configuration.Entries | Where-Object { $_.Enabled -and $_.Kind -eq 'Wildcard' } |
         ForEach-Object { $_.Key.Substring(1) })
@@ -223,6 +290,12 @@ function Get-Topology($Configuration) {
         Tunnel=$tunnel; TunnelRoutes=$tunnelRoutes; Active=($tunnel.Count -gt 0); Ready=$ready }
 }
 
+function Stop-ChildProcess([Diagnostics.Process]$Process) {
+    if ($Process.WaitForExit(0)) { return }
+    try { $Process.Kill() }
+    catch { if (-not $Process.WaitForExit(0)) { throw } }
+}
+
 function Get-Endpoints($Configuration) {
     $command = New-Object Diagnostics.ProcessStartInfo
     $command.FileName = $WgExe
@@ -233,7 +306,7 @@ function Get-Endpoints($Configuration) {
     $command.RedirectStandardError = $true
     $process = [Diagnostics.Process]::Start($command)
     try {
-        if (-not $process.WaitForExit(1000)) { $process.Kill(); return }
+        if (-not $process.WaitForExit(3000)) { Stop-ChildProcess $process; return }
         if ($process.ExitCode -ne 0) { return }
         foreach ($line in ($process.StandardOutput.ReadToEnd() -split '\r?\n')) {
             if ($line -match '\s(?<address>\[[0-9a-fA-F:%]+\]|[0-9.]+):\d+$') {
@@ -434,7 +507,7 @@ function Invoke-Reconcile($Configuration,$State,[string]$Reason,$Observations = 
     Save-Json $StatePath $State
 }
 
-function Invoke-DnsRefresh([bool]$Force, [string]$Only = '') {
+function Invoke-DnsRefresh([bool]$Force, [string[]]$Only = @()) {
     $configuration = Read-Json $ConfigPath
     $state = Read-Json $StatePath (New-State)
     $now = [DateTime]::UtcNow
@@ -445,11 +518,18 @@ function Invoke-DnsRefresh([bool]$Force, [string]$Only = '') {
         if (-not $first.Count) { Write-Log 'Physical DNS refresh postponed: no physical default gateway.'; return }
         $index = $first[0].Index
     }
+    $cachedByKey = @{}
+    foreach ($record in $state.Dns) { $cachedByKey[$record.Key] = $record }
     $requests = @{}
-    foreach ($entry in $configuration.Entries) {
-        if ($entry.Kind -ne 'Domain' -or ($Only -and $Only -ne $entry.Key) -or (-not $Force -and -not $entry.Enabled)) { continue }
-        $cached = $state.Dns | Where-Object Key -eq $entry.Key | Select-Object -First 1
+    $due = @(foreach ($entry in $configuration.Entries) {
+        if ($entry.Kind -ne 'Domain' -or ($Only.Count -and $entry.Key -notin $Only) -or (-not $Force -and -not $entry.Enabled)) { continue }
+        $cached = $cachedByKey[$entry.Key]
         if (-not $Force -and $cached -and (Get-Utc $cached.NextAttempt) -gt $now) { continue }
+        [pscustomobject]@{ Entry=$entry; LastAttempt=(Get-Utc $cached.Attempt) }
+    })
+    if (-not $Force) { $due = @($due | Sort-Object LastAttempt | Select-Object -First 24) }
+    foreach ($item in $due) {
+        $entry = $item.Entry
         $requests[$entry.Key] = @($entry.Key)
         if ($configuration.DiscoverWww -and -not $entry.Key.StartsWith('www.')) { $requests[$entry.Key] += 'www.' + $entry.Key }
     }
@@ -523,10 +603,10 @@ function Start-NetworkMonitor {
         Write-Log 'Listening for native Windows route and interface notifications.'
         while ($true) {
             try {
-                if ($dnsWorker -and ($dnsWorker.HasExited -or $dnsStarted.AddSeconds(100) -lt [DateTime]::UtcNow)) {
-                    if (-not $dnsWorker.HasExited) {
-                        try { $dnsWorker.Kill(); Write-Log 'DNS worker exceeded its time limit.' }
-                        catch { if (-not $dnsWorker.HasExited) { throw } }
+                if ($dnsWorker -and ($dnsWorker.WaitForExit(0) -or $dnsStarted.AddSeconds(100) -lt [DateTime]::UtcNow)) {
+                    if (-not $dnsWorker.WaitForExit(0)) {
+                        Stop-ChildProcess $dnsWorker
+                        Write-Log 'DNS worker exceeded its time limit.'
                     }
                     $dnsWorker.Dispose()
                     $dnsWorker = $null
@@ -602,11 +682,7 @@ function Start-NetworkMonitor {
         if ($dnsTrace) { $dnsTrace.Dispose() }
         if ($watcher) { $watcher.Dispose() }
         if ($dnsWorker) {
-            if (-not $dnsWorker.HasExited) {
-                try { $dnsWorker.Kill() }
-                catch { if (-not $dnsWorker.HasExited) { throw } }
-            }
-            $dnsWorker.Dispose()
+            try { Stop-ChildProcess $dnsWorker } finally { $dnsWorker.Dispose() }
         }
         $workerLock.Dispose()
     }

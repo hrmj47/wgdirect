@@ -75,6 +75,7 @@
           </Grid.RowDefinitions>
           <WrapPanel Margin="0,0,0,10">
             <Button x:Name="ToggleDirect"/><Button x:Name="RefreshRoutes"/>
+            <Button x:Name="ImportRoutes"/><Button x:Name="ExportAll"/>
           </WrapPanel>
           <Grid Grid.Row="1" Margin="0,0,0,12">
             <Grid.ColumnDefinitions><ColumnDefinition Width="3*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="2*"/></Grid.ColumnDefinitions>
@@ -89,7 +90,7 @@
             </StackPanel>
           </Grid>
           <DataGrid x:Name="Routes" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True"
-                    SelectionMode="Single" SelectionUnit="FullRow" CanUserAddRows="False"
+                    SelectionMode="Extended" SelectionUnit="FullRow" CanUserAddRows="False"
                     HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#E1E7EF"
                     Background="#FFFFFF" AlternatingRowBackground="#F5F7FA" RowHeaderWidth="0">
             <DataGrid.Columns>
@@ -100,6 +101,7 @@
           </DataGrid>
           <WrapPanel Grid.Row="3" Margin="0,12,0,0">
             <Button x:Name="ToggleEntry"/><Button x:Name="RemoveEntry"/><Button x:Name="TestEntry"/>
+            <Button x:Name="ExportSelected"/>
           </WrapPanel>
         </Grid>
       </TabItem>

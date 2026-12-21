@@ -33,7 +33,7 @@ if (Test-Path -LiteralPath $link) {
         Remove-Item -LiteralPath $link
     }
 }
-foreach ($name in 'wgdirect.cmd','WGDirect.ps1','Engine.ps1','Native.cs','DnsWatcher.cs','Lifecycle.ps1','Desktop.ps1','Desktop.xaml','Strings.json') {
+foreach ($name in 'wgdirect.cmd','WGDirect.ps1','Engine.ps1','Native.cs','DnsWatcher.cs','Community.ps1','CommunityDomains.cs','Lifecycle.ps1','Desktop.ps1','Desktop.xaml','Strings.json') {
     $file = Join-Path $Root $name
     if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
 }

@@ -105,6 +105,25 @@
           </WrapPanel>
         </Grid>
       </TabItem>
+      <TabItem x:Name="CommunityTab">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <StackPanel Margin="18" MaxWidth="840">
+            <TextBlock x:Name="CommunityIntro" Foreground="#41546C" TextWrapping="Wrap" Margin="0,0,0,12"/>
+            <UniformGrid x:Name="CommunityCards" Columns="2"/>
+            <WrapPanel Margin="0,12,0,12">
+              <Button x:Name="CommunitySave" Style="{StaticResource PrimaryButton}"/>
+              <Button x:Name="CommunityRefresh"/>
+            </WrapPanel>
+            <TextBlock x:Name="CommunitySummary" Foreground="#41546C" TextWrapping="Wrap"/>
+            <Label x:Name="CommunityLookupLabel" Target="{Binding ElementName=CommunityLookup}" Style="{StaticResource FieldLabel}"/>
+            <DockPanel>
+              <Button x:Name="CommunitySearch" DockPanel.Dock="Right"/>
+              <TextBox x:Name="CommunityLookup" FlowDirection="LeftToRight" Margin="0,0,8,0"/>
+            </DockPanel>
+            <TextBlock x:Name="CommunityLookupResult" Margin="0,6,0,8" TextWrapping="Wrap"/>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
       <TabItem x:Name="SettingsTab">
         <ScrollViewer VerticalScrollBarVisibility="Auto">
           <StackPanel Margin="18" MaxWidth="720" HorizontalAlignment="Stretch">

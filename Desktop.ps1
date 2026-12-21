@@ -42,6 +42,34 @@ $script:loadingRows = $false
 $script:needsSettings = $true
 $script:configuration = $null
 $script:state = $null
+$script:communityCards = @{}
+$script:communityLoaded = $false
+
+foreach ($group in $script:CommunityCatalog.Keys) {
+    $card = [Windows.Controls.Border]::new()
+    $card.Background = [Windows.Media.BrushConverter]::new().ConvertFromString('#F1F5FA')
+    $card.CornerRadius = [Windows.CornerRadius]::new(5)
+    $card.Margin = [Windows.Thickness]::new(0,0,8,8)
+    $card.Padding = [Windows.Thickness]::new(12)
+    $body = [Windows.Controls.StackPanel]::new()
+    $card.Child = $body
+    $option = [Windows.Controls.CheckBox]::new()
+    $option.FontWeight = 'SemiBold'
+    [void]$body.Children.Add($option)
+    $source = [Windows.Controls.TextBlock]::new()
+    $source.Margin = [Windows.Thickness]::new(0,5,0,0)
+    $source.Foreground = [Windows.Media.BrushConverter]::new().ConvertFromString('#41546C')
+    $source.Text = if ($group -eq 'hosted') { 'bootmortis / iran-hosted-domains' } else { 'V2Fly / Geosite' }
+    $source.FlowDirection = 'LeftToRight'
+    $source.TextWrapping = 'Wrap'
+    [void]$body.Children.Add($source)
+    $info = [Windows.Controls.TextBlock]::new()
+    $info.Margin = [Windows.Thickness]::new(0,5,0,0)
+    $info.TextWrapping = 'Wrap'
+    [void]$body.Children.Add($info)
+    [void]$ui.CommunityCards.Children.Add($card)
+    $script:communityCards[$group] = @{ Option=$option; Info=$info }
+}
 
 function Get-SelectedRoute { $ui.Routes.SelectedItem }
 
@@ -51,6 +79,9 @@ function Update-Buttons {
     foreach ($name in 'ToggleEntry','RemoveEntry','TestEntry') { $ui[$name].IsEnabled = $idle -and $ui.Routes.SelectedItems.Count -eq 1 }
     $ui.ExportAll.IsEnabled = $idle -and $script:configuration.Entries.Count -gt 0
     $ui.ExportSelected.IsEnabled = $idle -and $ui.Routes.SelectedItems.Count -gt 0
+    $ui.CommunityCards.IsEnabled = $idle
+    $ui.CommunitySave.IsEnabled = $idle
+    $ui.CommunityRefresh.IsEnabled = $idle -and @($script:configuration.Community | Where-Object { $_ }).Count -gt 0
     $ui.RescanButton.IsEnabled = $idle
     $ui.InstallButton.IsEnabled = $idle -and ($upgrade -or ($ui.Tunnel.Items.Count -eq 1 -and $ui.Tunnel.SelectedIndex -eq 0))
 }
@@ -86,6 +117,21 @@ function Refresh-View {
     }
     $script:configuration=$cfg
     $script:state=$snapshot
+    foreach ($group in $script:CommunityCatalog.Keys) {
+        $card = $script:communityCards[$group]
+        if (-not $script:communityLoaded) { $card.Option.IsChecked = $group -in $cfg.Community }
+        $info = if (-not $SmokeTest) { Read-Json (Join-Path $Root "community-$group.json") }
+        $card.Info.Text = if ($info.Updated) {
+            $last = (Get-Utc $info.Updated).ToLocalTime().ToString('g')
+            $label = if ($info.Error) { T 'CommunityCached' } else { T 'CommunityUpdated' }
+            $label -f $info.Count,$last
+        } elseif ($info.Error) { T 'CommunityUnavailable' }
+        else { T 'CommunityPending' }
+        $card.Info.ToolTip = $info.Error
+    }
+    $script:communityLoaded=$true
+    $ui.CommunitySummary.Text = if ($cfg.Startup) { (T 'CommunityObserved') -f @($snapshot.Community.Hosts | Where-Object { $_ }).Count }
+        else { T 'CommunityNeedsMonitor' }
     $direct = if ($cfg.Enabled) { T 'On' } else { T 'Off' }
     $connection = if (-not $snapshot.LastReconcile) { T 'Waiting' }
         elseif (([DateTime]::UtcNow - (Get-Utc $snapshot.LastReconcile)).TotalSeconds -gt 90) { T 'Stale' }
@@ -131,8 +177,13 @@ function Set-Language([string]$Code) {
     $ui.Layout.FlowDirection = if ($Code -eq 'fa') { 'RightToLeft' } else { 'LeftToRight' }
     $window.Title=T 'Title'
     $ui.Heading.Text=if ($Setup) { T 'SetupTitle' } else { T 'Title' }
-    foreach ($name in 'RoutesTab','SettingsTab') { $ui[$name].Header=T $name }
+    foreach ($name in 'RoutesTab','SettingsTab','CommunityTab') { $ui[$name].Header=T $name }
+    foreach ($group in $script:CommunityCatalog.Keys) {
+        $script:communityCards[$group].Option.Content = T "Community-$group"
+    }
+    $ui.CommunityIntro.Text = T 'CommunityIntro'
     foreach ($name in 'AddDestination','RefreshRoutes','ImportRoutes','ExportAll','ExportSelected','ToggleEntry','RemoveEntry','TestEntry','SaveSettings','OpenLog','Restore',
+        'CommunitySave','CommunityRefresh','CommunitySearch','CommunityLookupLabel',
         'DestinationLabel','SearchLabel','DnsLabel','IntervalLabel','Startup','DiscoverWww','TunnelLabel','InitialLabel','SetupDirect','InstallButton','RescanButton') {
         $ui[$name].Content=T $name
     }
@@ -287,6 +338,22 @@ $ui.ToggleDirect.Add_Click({ Invoke-Ui {
     Start-Command @($action)
 } })
 $ui.RefreshRoutes.Add_Click({ Invoke-Ui { Start-Command @('refresh') } })
+$ui.CommunitySave.Add_Click({ Invoke-Ui {
+    $groups = @($script:CommunityCatalog.Keys | Where-Object { $script:communityCards[$_].Option.IsChecked })
+    $selection = if ($groups.Count) { $groups -join ',' } else { 'none' }
+    Start-Command @('community-set',$selection)
+} })
+$ui.CommunityRefresh.Add_Click({ Invoke-Ui { Start-Command @('community-refresh') } })
+$ui.CommunitySearch.Add_Click({ Invoke-Ui {
+    $target = Convert-Target $ui.CommunityLookup.Text
+    if ($target.Kind -ne 'Domain') { throw (T 'CommunityLookupLabel') }
+    $matches = @(foreach ($group in $script:CommunityCatalog.Keys) {
+        $path = Get-CommunityPath "$group.txt"
+        if ($group -in $script:configuration.Community -and [IO.File]::Exists($path) -and
+            [WGDirect.CommunityDomains]::new([string[]]@($path)).Matches($target.Key)) { T "Community-$group" }
+    })
+    $ui.CommunityLookupResult.Text = if ($matches.Count) { $matches -join ' · ' } else { T 'CommunityNoMatch' }
+} })
 $ui.ImportRoutes.Add_Click({ Invoke-Ui {
     $dialog = [Microsoft.Win32.OpenFileDialog]::new()
     $dialog.Title = T 'ImportRoutes'
@@ -384,6 +451,7 @@ $timer.Add_Tick({ Invoke-Ui {
             }
         } else { $ui.Feedback.Text="$((T 'Failed')) $err" }
         if ($job.Kind -eq 'settings' -and $exitCode -eq 0) { $script:needsSettings=$true }
+        if ($job.Kind -eq 'community-set' -and $exitCode -eq 0) { $script:communityLoaded=$false }
         Update-Buttons
         Refresh-View
     } elseif (-not $Setup -and [DateTime]::UtcNow -ge $script:nextView) {
@@ -421,6 +489,9 @@ if ($SmokeTest) {
             try { $encoder.Save($file) } finally { $file.Dispose() }
         }
         if (-not $Setup) {
+            if ($script:communityCards.Count -ne 6 -or -not $script:communityCards['hosted'].Option.Content) {
+                throw 'Community categories are missing from the localized desktop.'
+            }
             $preview = New-ImportDialog @($script:configuration.Entries)
             if ($preview.List.SelectedItems.Count -ne 4) { throw 'Import preview did not select all routes.' }
             $preview.List.UnselectAll()

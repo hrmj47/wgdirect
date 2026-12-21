@@ -162,6 +162,30 @@ function Invoke-UserAction([string[]]$Tokens) {
     switch ($verb) {
         'status' { Show-Status; return }
         'list' { Show-Entries; return }
+        'community' {
+            $cfg = Read-Json $ConfigPath
+            foreach ($group in $script:CommunityCatalog.Keys) {
+                $report = Read-Json (Join-Path $Root "community-$group.json")
+                [pscustomobject]@{ Category=$group; Enabled=$group -in $cfg.Community; Rules=$report.Count
+                    Updated=$report.Updated; Error=$report.Error }
+            }
+            return
+        }
+        'community-set' {
+            $groups = if ($value -eq 'none') { @() } else { @($value.ToLowerInvariant() -split ',') }
+            foreach ($group in $groups) {
+                if ($group -notin $script:CommunityCatalog.Keys) { throw "Unknown community category: $group" }
+            }
+            Invoke-Locked -WaitMilliseconds 60000 -Action {
+                $cfg = Read-Json $ConfigPath
+                $cfg | Add-Member -NotePropertyName Community -NotePropertyValue @($groups | Select-Object -Unique) -Force
+                Save-Json $ConfigPath $cfg
+                if (-not $cfg.Startup) { Invoke-Reconcile $cfg (Read-Json $StatePath (New-State)) 'Community settings' }
+            }
+            return
+        }
+        'community-refresh' { Update-CommunitySources $true; return }
+        'community-internal' { Update-CommunitySources; return }
         'import' {
             if (-not $value) { throw 'Use wgdirect import <file.json or file.txt>.' }
             $entries = @(Read-RouteList $value)
@@ -199,7 +223,7 @@ function Invoke-UserAction([string[]]$Tokens) {
             }
         }
         { $_ -in 'on','off' } {}
-        default { throw 'Commands: list, add, remove, enable, disable, import, export, on, off, refresh, status, test, doctor, startup, interval, dns, www, restore.' }
+        default { throw 'Commands: list, add, remove, enable, disable, import, export, community, community-set, community-refresh, on, off, refresh, status, test, doctor, startup, interval, dns, www, restore.' }
     }
     $refresh = Invoke-Locked {
         $configuration = Read-Json $ConfigPath
@@ -309,8 +333,8 @@ try {
     if ($mode -eq 'import' -and $Command.Count -eq 2) {
         $Command[1] = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Command[1])
     }
-    if ($mode -notin 'list','status','test','doctor','export' -and -not (Test-Admin)) {
-        if ($mode -in 'worker','refresh-internal') { throw 'The background command requires an administrator.' }
+    if ($mode -notin 'list','status','test','doctor','export','community' -and -not (Test-Admin)) {
+        if ($mode -in 'worker','refresh-internal','community-internal') { throw 'The background command requires an administrator.' }
         $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($Command) -Compress)))
         $scriptPath = $PSCommandPath.Replace("'","''")
         $code = "$" + "items = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$payload'))); & '$scriptPath' @" + "items; exit $" + 'LASTEXITCODE'
@@ -324,7 +348,7 @@ try {
     exit 0
 } catch {
     $message = $_.Exception.GetBaseException().Message
-    if ((Test-Admin) -and $mode -in 'worker','refresh-internal') { Write-Log "$mode failure: $message" }
+    if ((Test-Admin) -and $mode -in 'worker','refresh-internal','community-internal') { Write-Log "$mode failure: $message" }
     [Console]::Error.WriteLine($message)
     exit 1
 }

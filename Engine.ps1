@@ -11,8 +11,9 @@ $script:Log = Join-Path $Root 'logs\manager.log'
 $script:PrivatePrefixes = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','100.64.0.0/10','169.254.0.0/16','fc00::/7','fe80::/10')
 
 if (-not ('WGDirect.Native' -as [type])) {
-    Add-Type -Path @((Join-Path $Root 'Native.cs'),(Join-Path $Root 'DnsWatcher.cs'))
+    Add-Type -Path @((Join-Path $Root 'Native.cs'),(Join-Path $Root 'DnsWatcher.cs'),(Join-Path $Root 'CommunityDomains.cs'))
 }
+. (Join-Path $Root 'Community.ps1')
 
 function Test-Admin {
     $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -139,7 +140,8 @@ function Convert-Target([string]$Text) {
     if ($textValue -match '^[0-9.]+$' -or $textValue -match '[/\[\]#?@:*]') { throw 'Invalid hostname, wildcard, IP address, or CIDR.' }
     try { $name = (New-Object Globalization.IdnMapping).GetAscii($textValue.TrimEnd('.')).ToLowerInvariant() }
     catch { throw 'Invalid internationalized hostname.' }
-    if ($name.Length -gt 253 -or $name -notmatch '^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$') {
+    $iranWildcard = $wildcard -and $name -eq 'ir'
+    if ($name.Length -gt 253 -or (-not $iranWildcard -and $name -notmatch '^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')) {
         throw 'Enter a fully qualified domain name or a leading *. followed by a domain.'
     }
     if ($wildcard) { return [pscustomobject]@{ Key="*.$name"; Kind='Wildcard'; Prefix=''; Port=0; Scheme=''; Enabled=$true } }
@@ -213,14 +215,15 @@ function Import-RouteList([object[]]$Entries) {
     if ($manualRefresh -and $names.Count) { Invoke-DnsRefresh $true $names }
 }
 
-function Update-WildcardDns($Configuration,$State,$Observations) {
+function Update-WildcardDns($Configuration,$State,$Observations,$Community = $null) {
     $suffixes = @($Configuration.Entries | Where-Object { $_.Enabled -and $_.Kind -eq 'Wildcard' } |
         ForEach-Object { $_.Key.Substring(1) })
     $now = [DateTime]::UtcNow
     $leases = @{}
-    if ($Configuration.Enabled -and $suffixes.Count) {
+    if ($Configuration.Enabled -and ($suffixes.Count -or $Community)) {
         foreach ($lease in $State.WildcardDns) {
-            if ((Get-Utc $lease.Expires) -gt $now -and [WGDirect.DnsWatcher]::Matches($lease.Name,$suffixes)) {
+            if ((Get-Utc $lease.Expires) -gt $now -and ([WGDirect.DnsWatcher]::Matches($lease.Name,$suffixes) -or
+                ($Community -and $Community.Matches($lease.Name)))) {
                 $lease.Addresses = @(foreach ($value in $lease.Addresses) {
                     $ip = [Net.IPAddress]::Parse($value)
                     if ($ip.IsIPv4MappedToIPv6) { $ip = $ip.MapToIPv4() }
@@ -230,7 +233,7 @@ function Update-WildcardDns($Configuration,$State,$Observations) {
             }
         }
         foreach ($answer in $Observations) {
-            if ([WGDirect.DnsWatcher]::Matches($answer.Name,$suffixes)) {
+            if ([WGDirect.DnsWatcher]::Matches($answer.Name,$suffixes) -or ($Community -and $Community.Matches($answer.Name))) {
                 $leases["$($answer.Name)/$($answer.Type)"] = [pscustomobject]@{
                     Name=$answer.Name; Type=$answer.Type; Addresses=@($answer.Addresses)
                     Expires=$now.AddMinutes(10).ToString('O')
@@ -286,7 +289,17 @@ function Get-Topology($Configuration) {
         [pscustomobject]@{ Name=$interfaces[[int]$_.Index].Name; Index=$_.Index; Hop=$_.Hop
             Family=[string]$_.Network.AddressFamily; Dns=$interfaces[[int]$_.Index].Dns }
     })
-    [pscustomobject]@{ Rows=$rows; Interfaces=$interfaces; Gateways=$gateways; Physical=$physical
+    $byPrefix = @{}
+    foreach ($row in $rows) {
+        if (-not $byPrefix.ContainsKey($row.Prefix)) { $byPrefix[$row.Prefix] = [Collections.Generic.List[object]]::new() }
+        $byPrefix[$row.Prefix].Add($row)
+    }
+    $physicalSpecific = @($rows | Where-Object {
+        $_.Length -gt 0 -and $interfaces.ContainsKey([int]$_.Index) -and
+        -not ($_.Protocol -eq 3 -and $_.Metric -eq $Metric)
+    } | Sort-Object @{Expression='Length';Descending=$true},Metric,Index)
+    [pscustomobject]@{ Rows=$rows; RowsByPrefix=$byPrefix; PhysicalSpecific=$physicalSpecific
+        Interfaces=$interfaces; Gateways=$gateways; Physical=$physical
         Tunnel=$tunnel; TunnelRoutes=$tunnelRoutes; Active=($tunnel.Count -gt 0); Ready=$ready }
 }
 
@@ -332,11 +345,9 @@ function Find-DirectRoute($Topology,[string]$Prefix,$Endpoints,$VerifiedLan = $n
         ($Topology.TunnelRoutes.Prefix -notcontains '::/1' -or $Topology.TunnelRoutes.Prefix -notcontains '8000::/1')) {
         return @{ Result='IPv6 VPN coverage missing' }
     }
-    $matching = @($Topology.Rows | Where-Object {
-        $_.Length -gt 0 -and $_.Length -le $bits -and [WGDirect.Native]::Contains($_.Network,$_.Length,$ip) -and
-        $Topology.Interfaces.ContainsKey([int]$_.Index) -and
-        -not ($_.Protocol -eq 3 -and $_.Metric -eq $Metric)
-    } | Sort-Object @{Expression='Length';Descending=$true},Metric,Index)
+    $matching = @($Topology.PhysicalSpecific | Where-Object {
+        $_.Length -le $bits -and [WGDirect.Native]::Contains($_.Network,$_.Length,$ip)
+    })
     $local = @($matching | Where-Object Protocol -eq 2 | Select-Object -First 1)
     $physical = $null
     if ($local.Count) { $physical = $local[0] }
@@ -372,21 +383,24 @@ function Find-DirectRoute($Topology,[string]$Prefix,$Endpoints,$VerifiedLan = $n
         ($best.Prefix -eq $Prefix -or ($physical.Length -gt 0 -and $best.Length -ge $physical.Length -and $best.Length -le $bits))) {
         return @{ Result='Existing direct route'; Route=$route }
     }
-    $conflicting = @($Topology.Rows | Where-Object {
-        $_.Prefix -eq $Prefix -and ($_.Index -ne $physical.Index -or $_.Hop -ne $physical.Hop) -and
+    $conflicting = @($Topology.RowsByPrefix[$Prefix] | Where-Object {
+        $_ -and ($_.Index -ne $physical.Index -or $_.Hop -ne $physical.Hop) -and
         -not ($_.Protocol -eq 3 -and $_.Metric -eq $Metric)
     })
     if ($conflicting.Count) { return @{ Result='Conflicting exact route exists' } }
-    $overlap = @($Topology.Rows | Where-Object {
-        $_.Length -gt $bits -and [WGDirect.Native]::Contains($ip,$bits,$_.Network) -and $_.Index -ne $physical.Index
-    })
-    if ($overlap.Count) { return @{ Result='More-specific route overlaps this subnet' } }
+    if ($bits -lt $ip.GetAddressBytes().Length * 8) {
+        $overlap = @($Topology.Rows | Where-Object {
+            $_.Length -gt $bits -and [WGDirect.Native]::Contains($ip,$bits,$_.Network) -and $_.Index -ne $physical.Index
+        })
+        if ($overlap.Count) { return @{ Result='More-specific route overlaps this subnet' } }
+    }
     @{ Result='Candidate'; Route=$route }
 }
 
 function Invoke-Reconcile($Configuration,$State,[string]$Reason,$Observations = @()) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    Update-WildcardDns $Configuration $State $Observations
+    $community = Get-CommunityMatcher $Configuration
+    Update-WildcardDns $Configuration $State $Observations $community
     $topology = Get-Topology $Configuration
     $owned = @(Read-Json $JournalPath @() | Where-Object { $_ })
     $wanted = @{}
@@ -396,16 +410,25 @@ function Invoke-Reconcile($Configuration,$State,[string]$Reason,$Observations = 
     if ($Configuration.Enabled -and $topology.Ready -and $topology.Physical.Count) {
         $endpoints = @(Get-Endpoints $Configuration)
     }
-    foreach ($entry in @($Configuration.Entries | Where-Object { $_ })) {
+    $entries = @($Configuration.Entries | Where-Object { $_ })
+    if ($community) { $entries += [pscustomobject]@{ Key='Community subscriptions'; Kind='Community'; Enabled=$true } }
+    $dnsByKey = @{}
+    foreach ($record in $State.Dns) { $dnsByKey[$record.Key] = $record }
+    foreach ($entry in $entries) {
         $records = @()
         $hosts = @()
         if ($entry.Kind -eq 'Domain') {
             $minimum = [DateTime]::UtcNow.AddHours(-1)
-            $records = @($State.Dns | Where-Object Key -eq $entry.Key | ForEach-Object Families |
+            $records = @($dnsByKey[$entry.Key].Families |
                 Where-Object { (Get-Utc $_.LastGood) -gt $minimum } | ForEach-Object Addresses | Sort-Object -Unique)
         }
         if ($entry.Kind -eq 'Wildcard') {
             $learned = @($State.WildcardDns | Where-Object { [WGDirect.DnsWatcher]::Matches($_.Name,@($entry.Key.Substring(1))) })
+            $hosts = @($learned | ForEach-Object Name | Sort-Object -Unique)
+            $records = @($learned | ForEach-Object Addresses | Sort-Object -Unique)
+        }
+        if ($entry.Kind -eq 'Community') {
+            $learned = @($State.WildcardDns | Where-Object { $community.Matches($_.Name) })
             $hosts = @($learned | ForEach-Object Name | Sort-Object -Unique)
             $records = @($learned | ForEach-Object Addresses | Sort-Object -Unique)
         }
@@ -434,7 +457,8 @@ function Invoke-Reconcile($Configuration,$State,[string]$Reason,$Observations = 
         }
     }
     foreach ($old in @($owned)) {
-        $actual = @($topology.Rows | Where-Object { Test-SameRoute $_ $old } | Where-Object { $_.Metric -eq $Metric -and $_.Protocol -eq 3 })
+        $actual = @($topology.RowsByPrefix[$old.Prefix] | Where-Object { Test-SameRoute $_ $old } |
+            Where-Object { $_.Metric -eq $Metric -and $_.Protocol -eq 3 })
         $selected = $wanted[$old.Prefix]
         if ($actual.Count -and $selected -and $selected.Route -and (Test-SameRoute $selected.Route $old)) { continue }
         if ($actual.Count) {
@@ -443,16 +467,19 @@ function Invoke-Reconcile($Configuration,$State,[string]$Reason,$Observations = 
         }
         $owned = @($owned | Where-Object { -not (Test-SameRoute $_ $old) })
     }
+    $ownedByPrefix = @{}
+    foreach ($route in $owned) { $ownedByPrefix[$route.Prefix] += @($route) }
     $create = @{}
     foreach ($prefix in $wanted.Keys) {
         $selection = $wanted[$prefix]
         if ($selection.Result -ne 'Candidate') { continue }
         $route = $selection.Route
-        if (@($owned | Where-Object { Test-SameRoute $_ $route }).Count) { continue }
-        if (@($topology.Rows | Where-Object { Test-SameRoute $_ $route }).Count) {
+        if (@($ownedByPrefix[$prefix] | Where-Object { Test-SameRoute $_ $route }).Count) { continue }
+        if (@($topology.RowsByPrefix[$prefix] | Where-Object { Test-SameRoute $_ $route }).Count) {
             $selection.Result = 'Existing exact route does not win'
         } else {
             $owned += $route
+            $ownedByPrefix[$prefix] += @($route)
             $create[$prefix] = $route
         }
     }
@@ -464,7 +491,7 @@ function Invoke-Reconcile($Configuration,$State,[string]$Reason,$Observations = 
         $route = $selected.Route
         $result = $selected.Result
         if ($route) {
-            $isOwned = @($owned | Where-Object { Test-SameRoute $_ $route }).Count -gt 0
+            $isOwned = @($ownedByPrefix[$prefix] | Where-Object { Test-SameRoute $_ $route }).Count -gt 0
             if ($create.ContainsKey($prefix)) {
                 try { [WGDirect.Native]::Change($true,$prefix,$route.Index,$route.Hop,$Metric) }
                 catch {
@@ -491,6 +518,7 @@ function Invoke-Reconcile($Configuration,$State,[string]$Reason,$Observations = 
     $oldCount = $State.RouteCount
     $transition = $State.TunnelActive -ne $topology.Active -or $State.Ready -ne $topology.Ready
     $State.Entries = @($Configuration.Entries | ForEach-Object { $status[$_.Key] })
+    $State | Add-Member -NotePropertyName Community -NotePropertyValue $status['Community subscriptions'] -Force
     $State.TunnelActive = $topology.Active
     $State.Ready = $topology.Ready
     $State.TunnelIndex = $topology.Tunnel | Select-Object -First 1
@@ -591,6 +619,10 @@ function Start-NetworkMonitor {
     catch [IO.IOException] { return }
     $watcher = $null
     $dnsWorker = $null
+    $communityWorker = $null
+    $communityStarted = [DateTime]::MinValue
+    $previousCommunity = ''
+    $nextCommunityCheck = [DateTime]::MinValue
     $dnsTrace = $null
     $nextDnsTrace = [DateTime]::MinValue
     $pendingDns = @{}
@@ -613,14 +645,32 @@ function Start-NetworkMonitor {
                 }
                 $configuration = Read-Json $ConfigPath
                 $status = Read-Json $StatePath (New-State)
+                $community = if ($configuration.Enabled) { Get-CommunityMatcher $configuration }
+                $communityKey = if ($community) { $script:CommunitySignature } else { '' }
+                if ($communityKey -ne $previousCommunity) {
+                    $reason = 'Community sources changed'
+                    $previousCommunity = $communityKey
+                }
+                if ($communityWorker -and ($communityWorker.WaitForExit(0) -or $communityStarted.AddMinutes(8) -lt [DateTime]::UtcNow)) {
+                    Stop-ChildProcess $communityWorker
+                    $communityWorker.Dispose()
+                    $communityWorker = $null
+                }
+                if (-not $communityWorker -and $configuration.Enabled -and $configuration.Community.Count -and
+                    $status.Ready -and [DateTime]::UtcNow -ge $nextCommunityCheck) {
+                    $communityStarted = [DateTime]::UtcNow
+                    $nextCommunityCheck = $communityStarted.AddMinutes(5)
+                    $communityWorker = Start-Process $PsExe -ArgumentList ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+                        (Join-Path $Root 'WGDirect.ps1') + '" community-internal') -WindowStyle Hidden -PassThru
+                }
                 $suffixes = [string[]]@($configuration.Entries |
                     Where-Object { $configuration.Enabled -and $_.Enabled -and $_.Kind -eq 'Wildcard' } |
                     ForEach-Object { $_.Key.Substring(1) })
-                if ($dnsTrace -and (-not $suffixes.Count -or -not $dnsTrace.IsRunning)) {
+                if ($dnsTrace -and ((-not $suffixes.Count -and -not $community) -or -not $dnsTrace.IsRunning)) {
                     $dnsTrace.Dispose()
                     $dnsTrace = $null
                 }
-                if ($suffixes.Count -and -not $dnsTrace -and [DateTime]::UtcNow -ge $nextDnsTrace) {
+                if (($suffixes.Count -or $community) -and -not $dnsTrace -and [DateTime]::UtcNow -ge $nextDnsTrace) {
                     $nextDnsTrace = [DateTime]::UtcNow.AddSeconds(25)
                     try {
                         $dnsTrace = [WGDirect.DnsWatcher]::new($suffixes)
@@ -629,6 +679,7 @@ function Start-NetworkMonitor {
                 }
                 if ($dnsTrace) {
                     $dnsTrace.Watch($suffixes)
+                    $dnsTrace.WatchCommunity($community)
                     foreach ($answer in $dnsTrace.Drain()) {
                         $pendingDns["$($answer.Name)/$($answer.Type)"] = $answer
                         if (-not $reason) { $reason = 'Wildcard DNS' }
@@ -683,6 +734,9 @@ function Start-NetworkMonitor {
         if ($watcher) { $watcher.Dispose() }
         if ($dnsWorker) {
             try { Stop-ChildProcess $dnsWorker } finally { $dnsWorker.Dispose() }
+        }
+        if ($communityWorker) {
+            try { Stop-ChildProcess $communityWorker } finally { $communityWorker.Dispose() }
         }
         $workerLock.Dispose()
     }

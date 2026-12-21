@@ -25,6 +25,16 @@ wgdirect export "C:\Users\YourName\Desktop\routes.json"
 wgdirect import "C:\Users\YourName\Desktop\routes.json"
 ```
 
+## Community subscriptions
+
+In **Community**, choose categories and save. The monitor downloads selected sources and refreshes them daily. If a download fails, it keeps the last valid copy. **Refresh saved sources** requests an immediate refresh. Enter a hostname or HTTP(S) URL to check the enabled lists.
+
+- The Geosite source supplies Iranian domains, finance, government and education, commerce, and media. WGDirect uses domain suffix and exact host rules. [V2Fly domain-list-community](https://github.com/v2fly/domain-list-community/tree/master/data)
+- The hosted category uses the direct list of other domains hosted in Iran. [Iran Hosted Domains](https://github.com/bootmortis/iran-hosted-domains)
+- The monitor adds routes when it sees matching Windows DNS responses. An application can start its first connection before the route is ready. An independent resolver may bypass Windows DNS observation.
+
+Use `wgdirect community` for status or `wgdirect community-refresh` to refresh. Use `wgdirect community-set "regional,finance,public,commerce,media,hosted"` to select categories or pass `none` to disable subscriptions.
+
 ## Routing behavior
 
 - Add a hostname, URL, IPv4 or IPv6 address, CIDR subnet, or wildcard such as `*.example.net`. A wildcard matches one or more levels below its suffix. Add the apex `example.net` separately if needed.

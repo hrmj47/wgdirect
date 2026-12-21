@@ -21,6 +21,7 @@ namespace WGDirect
         private readonly ConcurrentDictionary<string, Answer> pending =
             new ConcurrentDictionary<string, Answer>(StringComparer.OrdinalIgnoreCase);
         private volatile string[] suffixes;
+        private volatile CommunityDomains community;
         private readonly EventCallback callback;
         private readonly Thread consumer;
         private ulong session;
@@ -138,6 +139,8 @@ namespace WGDirect
 
         public void Watch(string[] watchedSuffixes) { suffixes = watchedSuffixes; }
 
+        public void WatchCommunity(CommunityDomains matcher) { community = matcher; }
+
         public static bool Matches(string name, string[] watchedSuffixes)
         {
             if (String.IsNullOrEmpty(name)) return false;
@@ -177,7 +180,8 @@ namespace WGDirect
             string name;
             try { name = new IdnMapping().GetAscii(raw.TrimEnd('.')).ToLowerInvariant(); }
             catch (ArgumentException) { return; }
-            if (!Matches(name, suffixes)) return;
+            var currentCommunity = community;
+            if (!Matches(name, suffixes) && (currentCommunity == null || !currentCommunity.Matches(name))) return;
 
             // Event 3008 v0 is a packed QueryType, QueryOptions, QueryStatus, and QueryResults.
             int type = Marshal.ReadInt32(data, offset);

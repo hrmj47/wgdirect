@@ -77,7 +77,7 @@ try {
         -not [IO.File]::Exists((Join-Path $target 'backups\original.conf.dpapi')))) { throw 'Update requires a previously installed manager and original backup.' }
     $networkTask = Get-ScheduledTask -TaskName 'WGDirect Network Monitor' -ErrorAction SilentlyContinue
     if ($networkTask -and $networkTask.State -eq 'Running') { Stop-ScheduledTask -TaskName 'WGDirect Network Monitor' }
-    foreach ($file in 'WGDirect.ps1','Engine.ps1','Native.cs','DnsWatcher.cs','Lifecycle.ps1','wgdirect.cmd','README.md','README.fa.md','LICENSE',
+    foreach ($file in 'WGDirect.ps1','Engine.ps1','Native.cs','DnsWatcher.cs','Community.ps1','CommunityDomains.cs','Lifecycle.ps1','wgdirect.cmd','README.md','README.fa.md','LICENSE',
         'Uninstall.ps1','Desktop.ps1','Desktop.xaml','Strings.json') {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination (Join-Path $target $file) -Force
     }
@@ -143,7 +143,7 @@ public static class WGDirectEnvironment {
     $uninstaller = Join-Path $target 'Uninstall.ps1'
     [void](New-Item -Path $uninstallKey -Force)
     Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayName -Value 'WireGuard Direct Manager'
-    Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value '1.2.0'
+    Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value '1.3.0'
     Set-ItemProperty -LiteralPath $uninstallKey -Name Publisher -Value 'WGDirect'
     Set-ItemProperty -LiteralPath $uninstallKey -Name InstallLocation -Value $target
     Set-ItemProperty -LiteralPath $uninstallKey -Name UninstallString -Value ('"' + $windowsPowerShell +

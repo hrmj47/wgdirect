@@ -10,7 +10,9 @@ $script:JournalPath = Join-Path $Root 'owned-routes.json'
 $script:Log = Join-Path $Root 'logs\manager.log'
 $script:PrivatePrefixes = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','100.64.0.0/10','169.254.0.0/16','fc00::/7','fe80::/10')
 
-if (-not ('WGDirect.Native' -as [type])) { Add-Type -Path (Join-Path $Root 'Native.cs') }
+if (-not ('WGDirect.Native' -as [type])) {
+    Add-Type -Path @((Join-Path $Root 'Native.cs'),(Join-Path $Root 'DnsWatcher.cs'))
+}
 
 function Test-Admin {
     $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -90,7 +92,7 @@ function Invoke-Locked([scriptblock]$Action, [int]$WaitMilliseconds = 20000) {
 
 function New-State {
     [pscustomobject]@{
-        Dns = @(); Entries = @(); LastRefresh = $null; LastReconcile = $null
+        Dns = @(); WildcardDns = @(); Entries = @(); LastRefresh = $null; LastReconcile = $null
         TunnelActive = $false; Ready = $false; TunnelIndex = 0; Physical = @()
         RouteCount = 0; LastTransition = $null; LastReason = ''; EndpointStatus = ''
     }
@@ -98,7 +100,8 @@ function New-State {
 
 function Convert-Target([string]$Text) {
     $textValue = $Text.Trim()
-    if ($textValue.Length -gt 2048 -or $textValue -match '[\x00-\x20\x7f]') { throw 'Use a hostname, an HTTP(S) URL, an IP address or a CIDR.' }
+    if ($textValue.Length -gt 2048 -or $textValue -match '[\x00-\x20\x7f]') { throw 'Use a hostname, *.domain, an HTTP(S) URL, an IP address or a CIDR.' }
+    $wildcard = $textValue.StartsWith('*.')
     $port = 0
     $scheme = ''
     if ($textValue -match '^[a-z][a-z0-9+.-]*://') {
@@ -132,13 +135,43 @@ function Convert-Target([string]$Text) {
         if ($bits -eq $maximum) { $value = $ip.ToString() }
         return [pscustomobject]@{ Key=$value; Kind='IP'; Prefix=$prefix; Port=$port; Scheme=$scheme; Enabled=$true }
     }
-    if ($textValue -match '^[0-9.]+$' -or $textValue -match '[/\[\]#?@:*]') { throw 'Invalid hostname, IP address, or CIDR.' }
+    if ($wildcard) { $textValue = $textValue.Substring(2) }
+    if ($textValue -match '^[0-9.]+$' -or $textValue -match '[/\[\]#?@:*]') { throw 'Invalid hostname, wildcard, IP address, or CIDR.' }
     try { $name = (New-Object Globalization.IdnMapping).GetAscii($textValue.TrimEnd('.')).ToLowerInvariant() }
     catch { throw 'Invalid internationalized hostname.' }
     if ($name.Length -gt 253 -or $name -notmatch '^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$') {
-        throw 'Enter a fully qualified domain name without wildcards.'
+        throw 'Enter a fully qualified domain name or a leading *. followed by a domain.'
     }
+    if ($wildcard) { return [pscustomobject]@{ Key="*.$name"; Kind='Wildcard'; Prefix=''; Port=0; Scheme=''; Enabled=$true } }
     [pscustomobject]@{ Key=$name; Kind='Domain'; Prefix=''; Port=$port; Scheme=$scheme; Enabled=$true }
+}
+
+function Update-WildcardDns($Configuration,$State,$Observations) {
+    $suffixes = @($Configuration.Entries | Where-Object { $_.Enabled -and $_.Kind -eq 'Wildcard' } |
+        ForEach-Object { $_.Key.Substring(1) })
+    $now = [DateTime]::UtcNow
+    $leases = @{}
+    if ($Configuration.Enabled -and $suffixes.Count) {
+        foreach ($lease in $State.WildcardDns) {
+            if ((Get-Utc $lease.Expires) -gt $now -and [WGDirect.DnsWatcher]::Matches($lease.Name,$suffixes)) {
+                $lease.Addresses = @(foreach ($value in $lease.Addresses) {
+                    $ip = [Net.IPAddress]::Parse($value)
+                    if ($ip.IsIPv4MappedToIPv6) { $ip = $ip.MapToIPv4() }
+                    $ip.ToString()
+                })
+                $leases["$($lease.Name)/$($lease.Type)"] = $lease
+            }
+        }
+        foreach ($answer in $Observations) {
+            if ([WGDirect.DnsWatcher]::Matches($answer.Name,$suffixes)) {
+                $leases["$($answer.Name)/$($answer.Type)"] = [pscustomobject]@{
+                    Name=$answer.Name; Type=$answer.Type; Addresses=@($answer.Addresses)
+                    Expires=$now.AddMinutes(10).ToString('O')
+                }
+            }
+        }
+    }
+    $State | Add-Member -NotePropertyName WildcardDns -NotePropertyValue @($leases.Values) -Force
 }
 
 function Get-Topology($Configuration) {
@@ -278,8 +311,9 @@ function Find-DirectRoute($Topology,[string]$Prefix,$Endpoints,$VerifiedLan = $n
     @{ Result='Candidate'; Route=$route }
 }
 
-function Invoke-Reconcile($Configuration,$State,[string]$Reason) {
+function Invoke-Reconcile($Configuration,$State,[string]$Reason,$Observations = @()) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
+    Update-WildcardDns $Configuration $State $Observations
     $topology = Get-Topology $Configuration
     $owned = @(Read-Json $JournalPath @() | Where-Object { $_ })
     $wanted = @{}
@@ -291,10 +325,16 @@ function Invoke-Reconcile($Configuration,$State,[string]$Reason) {
     }
     foreach ($entry in @($Configuration.Entries | Where-Object { $_ })) {
         $records = @()
+        $hosts = @()
         if ($entry.Kind -eq 'Domain') {
             $minimum = [DateTime]::UtcNow.AddHours(-1)
             $records = @($State.Dns | Where-Object Key -eq $entry.Key | ForEach-Object Families |
                 Where-Object { (Get-Utc $_.LastGood) -gt $minimum } | ForEach-Object Addresses | Sort-Object -Unique)
+        }
+        if ($entry.Kind -eq 'Wildcard') {
+            $learned = @($State.WildcardDns | Where-Object { [WGDirect.DnsWatcher]::Matches($_.Name,@($entry.Key.Substring(1))) })
+            $hosts = @($learned | ForEach-Object Name | Sort-Object -Unique)
+            $records = @($learned | ForEach-Object Addresses | Sort-Object -Unique)
         }
         $prefixes = @()
         if ($entry.Kind -eq 'IP') { $prefixes = @($entry.Prefix) }
@@ -303,7 +343,8 @@ function Invoke-Reconcile($Configuration,$State,[string]$Reason) {
             $size = $ip.GetAddressBytes().Length * 8
             try { $prefixes += (Convert-Target "$ip/$size").Prefix } catch {}
         }
-        $status[$entry.Key] = [pscustomobject]@{ Key=$entry.Key; Routes=@(); Addresses=@($records); State='Unresolved' }
+        $defaultState = if ($entry.Kind -eq 'Wildcard') { 'Waiting for subdomain DNS' } else { 'Unresolved' }
+        $status[$entry.Key] = [pscustomobject]@{ Key=$entry.Key; Routes=@(); Addresses=@($records); Hosts=$hosts; State=$defaultState }
         if (-not $entry.Enabled) { $status[$entry.Key].State='Disabled'; continue }
         if (-not $prefixes.Count) { continue }
         if (-not $Configuration.Enabled) { $status[$entry.Key].State='Global off'; continue }
@@ -470,6 +511,9 @@ function Start-NetworkMonitor {
     catch [IO.IOException] { return }
     $watcher = $null
     $dnsWorker = $null
+    $dnsTrace = $null
+    $nextDnsTrace = [DateTime]::MinValue
+    $pendingDns = @{}
     try {
         $watcher = New-Object WGDirect.Native+Watcher
         $reason = 'Monitor startup'
@@ -489,11 +533,32 @@ function Start-NetworkMonitor {
                 }
                 $configuration = Read-Json $ConfigPath
                 $status = Read-Json $StatePath (New-State)
+                $suffixes = [string[]]@($configuration.Entries |
+                    Where-Object { $configuration.Enabled -and $_.Enabled -and $_.Kind -eq 'Wildcard' } |
+                    ForEach-Object { $_.Key.Substring(1) })
+                if ($dnsTrace -and (-not $suffixes.Count -or -not $dnsTrace.IsRunning)) {
+                    $dnsTrace.Dispose()
+                    $dnsTrace = $null
+                }
+                if ($suffixes.Count -and -not $dnsTrace -and [DateTime]::UtcNow -ge $nextDnsTrace) {
+                    $nextDnsTrace = [DateTime]::UtcNow.AddSeconds(25)
+                    try {
+                        $dnsTrace = [WGDirect.DnsWatcher]::new($suffixes)
+                        Write-Log 'Watching Windows DNS lookups for configured wildcard routes.'
+                    } catch { Write-Log "Wildcard DNS listener will retry: $($_.Exception.GetBaseException().Message)" }
+                }
+                if ($dnsTrace) {
+                    $dnsTrace.Watch($suffixes)
+                    foreach ($answer in $dnsTrace.Drain()) {
+                        $pendingDns["$($answer.Name)/$($answer.Type)"] = $answer
+                        if (-not $reason) { $reason = 'Wildcard DNS' }
+                    }
+                }
                 if ($reason -or [DateTime]::UtcNow -ge $nextScan) {
                     if (-not $reason) { $reason = 'Fallback timer' }
                     try {
                         Invoke-Locked -WaitMilliseconds 0 -Action {
-                            Invoke-Reconcile (Read-Json $ConfigPath) (Read-Json $StatePath (New-State)) $reason
+                            Invoke-Reconcile (Read-Json $ConfigPath) (Read-Json $StatePath (New-State)) $reason @($pendingDns.Values)
                         }
                     } catch [TimeoutException] {
                         if (-not $waitingForLock) {
@@ -503,6 +568,7 @@ function Start-NetworkMonitor {
                         Start-Sleep -Milliseconds 500
                         continue
                     }
+                    $pendingDns.Clear()
                     $waitingForLock = $false
                     $status = Read-Json $StatePath (New-State)
                     $nextScan = [DateTime]::UtcNow.AddSeconds(25)
@@ -520,7 +586,8 @@ function Start-NetworkMonitor {
                             (Join-Path $Root 'WGDirect.ps1') + '" refresh-internal') -WindowStyle Hidden -PassThru
                     }
                 }
-                if ($watcher.Wait(1000)) {
+                $eventWait = if ($dnsTrace) { 500 } else { 1000 }
+                if ($watcher.Wait($eventWait)) {
                     Start-Sleep -Milliseconds 180
                     while ($watcher.Wait(0)) {}
                     $reason = 'Network event'
@@ -532,6 +599,7 @@ function Start-NetworkMonitor {
             }
         }
     } finally {
+        if ($dnsTrace) { $dnsTrace.Dispose() }
         if ($watcher) { $watcher.Dispose() }
         if ($dnsWorker) {
             if (-not $dnsWorker.HasExited) {
@@ -558,5 +626,6 @@ function Set-MonitorStartup([bool]$Enable) {
             Stop-ScheduledTask -TaskName $TaskName
             Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
         }
+        [WGDirect.DnsWatcher]::StopOrphan()
     }
 }

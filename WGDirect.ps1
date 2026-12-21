@@ -16,7 +16,7 @@ function Show-Status {
     }
     if (-not $links.Physical.Count) { Write-Host ' Network      No usable physical gateway' -ForegroundColor Yellow }
     $enabled = @($configuration.Entries | Where-Object Enabled)
-    $domains = @($enabled | Where-Object Kind -eq 'Domain').Count
+    $domains = @($enabled | Where-Object Kind -in 'Domain','Wildcard').Count
     $ips = @($enabled | Where-Object Kind -eq 'IP').Count
     $failed = @($state.Entries | Where-Object { $_.State -eq 'Unresolved' -or @($_.Routes | Where-Object Status -notin 'Direct verified','Existing direct route').Count } | ForEach-Object Key)
     Write-Host " Entries      $domains domains | $ips IPs/subnets enabled"
@@ -36,6 +36,7 @@ function Show-Entries {
         $port = if ($entry.Port) { " / test TCP $($entry.Port)" } else { '' }
         $color = if ($entry.Enabled) { 'Cyan' } else { 'DarkGray' }
         Write-Host "$($entry.Key) [$flag$port]" -ForegroundColor $color
+        if ($known.Hosts.Count) { Write-Host "  Observed: $($known.Hosts -join ', ')" }
         if ($cache) {
             if ($cache.LastResolved) { Write-Host "  Last resolved $($cache.LastResolved)" }
             foreach ($family in $cache.Families) {
@@ -76,12 +77,14 @@ function Show-Tests([string]$Target) {
         $managed = $state.Entries | Where-Object Key -eq $entry.Key
         $addresses = @()
         if ($entry.Kind -eq 'IP') { $addresses = @($entry.Prefix.Split('/')[0]) }
+        elseif ($entry.Kind -eq 'Wildcard') { $addresses = @($managed.Addresses | Where-Object { $_ }) }
         elseif ($cached) { $addresses = @($cached.Addresses) }
         else {
             $addresses = @([WGDirect.Native]::ResolveMany([string[]]@($entry.Key),0) | ForEach-Object Addresses)
         }
         if (-not $addresses.Count) {
-            Write-Host "$($entry.Key) | unresolved | DNS $($cached.Families.Code -join ', ')" -ForegroundColor Yellow
+            if ($entry.Kind -eq 'Wildcard') { Write-Host "$($entry.Key) | waiting for observed subdomain DNS" -ForegroundColor Yellow }
+            else { Write-Host "$($entry.Key) | unresolved | DNS $($cached.Families.Code -join ', ')" -ForegroundColor Yellow }
             continue
         }
         foreach ($address in $addresses) {
@@ -177,7 +180,7 @@ function Invoke-UserAction([string[]]$Tokens) {
         { $_ -in 'add','remove','enable','disable','toggle','add-domain','add-ip' } {
             if (-not $value) { throw 'A destination is required.' }
             $entry = Convert-Target $value
-            if (($verb -eq 'add-domain' -and $entry.Kind -ne 'Domain') -or ($verb -eq 'add-ip' -and $entry.Kind -ne 'IP')) {
+            if (($verb -eq 'add-domain' -and $entry.Kind -notin 'Domain','Wildcard') -or ($verb -eq 'add-ip' -and $entry.Kind -ne 'IP')) {
                 throw 'This destination belongs in the other add menu.'
             }
         }

@@ -11,8 +11,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Installs the bilingual WireGuard Direct Manager for Windows")]
 [assembly: AssemblyProduct("WireGuard Direct Manager")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 hrmj47")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
-[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 internal static class SetupLauncher
 {

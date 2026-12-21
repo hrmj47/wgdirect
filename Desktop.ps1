@@ -68,7 +68,7 @@ function Refresh-View {
     if ($Setup) { return }
     if ($SmokeTest) {
         $cfg = [pscustomobject]@{ Tunnel='Example'; Enabled=$true; Startup=$true; DiscoverWww=$false; DnsMode='System'; RefreshSeconds=300
-            Entries=@((Convert-Target 'example.com'),(Convert-Target '192.0.2.15'),(Convert-Target 'example.invalid')) }
+            Entries=@((Convert-Target 'example.com'),(Convert-Target '192.0.2.15'),(Convert-Target 'example.invalid'),(Convert-Target '*.example.net')) }
         $snapshot = New-State
         $snapshot.Ready=$true
         $snapshot.RouteCount=2
@@ -76,7 +76,8 @@ function Refresh-View {
         $snapshot.Entries=@(
             [pscustomobject]@{Key='example.com'; Addresses=@('192.0.2.40'); State='Evaluated'; Routes=@(@{Status='Direct verified'})},
             [pscustomobject]@{Key='192.0.2.15'; State='Evaluated'; Routes=@(@{Status='Direct verified'})},
-            [pscustomobject]@{Key='example.invalid'; State='Unresolved'})
+            [pscustomobject]@{Key='example.invalid'; State='Unresolved'},
+            [pscustomobject]@{Key='*.example.net'; State='Waiting for subdomain DNS'})
     } else {
         $cfg = Read-Json $ConfigPath
         $snapshot = Read-Json $StatePath (New-State)
@@ -97,6 +98,7 @@ function Refresh-View {
             ([string]$addresses).IndexOf($filter,[StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
         $status = if (-not $entry.Enabled) { 'Disabled' }
             elseif ($current.State -eq 'Unresolved') { 'Unresolved' }
+            elseif ($current.State -eq 'Waiting for subdomain DNS') { 'WaitingWildcard' }
             elseif (-not $cfg.Enabled -or $connection -eq (T 'Stale') -or -not $current.Routes.Count) { 'Pending' }
             elseif (@($current.Routes | Where-Object Status -notin 'Direct verified','Existing direct route').Count) { 'Review' }
             else { 'Direct' }
@@ -322,7 +324,9 @@ if ($SmokeTest) {
             $ui.Search.Text='example.com'
             if ($ui.Routes.Items.Count -ne 1) { throw 'The destination filter did not match the fixture.' }
             $ui.Search.Clear()
-            if ($ui.Routes.Items.Count -ne 3) { throw 'The destination grid did not show all fixtures.' }
+            if ($ui.Routes.Items.Count -ne 4 -or -not ($ui.Routes.Items | Where-Object Destination -eq '*.example.net')) {
+                throw 'The destination grid did not show all fixtures, including the wildcard.'
+            }
         } elseif ($ui.Tunnel.Items.Count -ne 1 -or -not $ui.InstallButton.IsEnabled) { throw 'Setup did not accept the example tunnel.' }
         Write-Output "$code $($ui.Layout.FlowDirection) $($ui.Heading.Text)"
     }

@@ -15,7 +15,8 @@ Setup starts with an empty destination list. WireGuard and a working user-owned 
 
 ## Routing behavior
 
-- Add a hostname, URL, IPv4 or IPv6 address, or CIDR subnet. The monitor resolves domain entries and updates their host routes when the answers change. Add subdomains explicitly or enable optional `www` discovery.
+- Add a hostname, URL, IPv4 or IPv6 address, CIDR subnet, or wildcard such as `*.example.net`. A wildcard matches one or more levels below its suffix. Add the apex `example.net` separately if needed.
+- Enable the background monitor for wildcard routes. WGDirect learns IPs from successful requests handled by the Windows DNS Client. Routes appear after lookup and learned IPs expire after ten minutes unless observed again. A first connection can precede the route. Applications using an independent DNS resolver may require an exact hostname or IP entry.
 - IP routing is shared by applications. If several names resolve to the same IP, all traffic routed to that address uses the same path. The test button checks the selected route and performs the relevant TCP probe.
 - A direct route needs a compatible physical route. Privately routed subnets need an existing physical subnet or a verified next hop. Direct IPv6 requires usable physical IPv6 connectivity and corresponding WireGuard defaults.
 - Installing against a supported full tunnel can reconnect WireGuard and split its default routes. This disables the client's strict kill switch. If WireGuard disconnects, Windows can send ordinary traffic through the physical network. [WireGuard routing and firewall notes](https://git.zx2c4.com/wireguard-windows/about/docs/netquirk.md)
@@ -28,6 +29,7 @@ Run the following in Windows PowerShell from the source folder.
 ```powershell
 .\Build-Package.ps1
 .\Test-MonitorLock.ps1
+.\Test-WildcardDns.ps1
 powershell.exe -NoProfile -STA -File .\Desktop.ps1 -SmokeTest
 powershell.exe -NoProfile -STA -File .\Desktop.ps1 -Setup -SmokeTest
 ```

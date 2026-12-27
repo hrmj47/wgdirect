@@ -33,6 +33,20 @@ Update-WildcardDns $configuration $state @([pscustomobject]@{
 if ($state.WildcardDns.Count -ne 1 -or $state.WildcardDns[0].Addresses[0] -ne '192.0.2.16') {
     throw 'Wildcard expiry or address replacement failed.'
 }
+$StatePath = Join-Path ([IO.Path]::GetTempPath()) ('wgdirect-dns-' + [Guid]::NewGuid() + '.json')
+try {
+    $lease = $state.WildcardDns[0]
+    $lease.Expires = [DateTime]::UtcNow.AddMinutes(8).ToString('O')
+    $known = [pscustomobject]@{ Name=$lease.Name; Type=1; Addresses=@('192.0.2.16') }
+    $changed = [pscustomobject]@{ Name=$lease.Name; Type=1; Addresses=@('192.0.2.17') }
+    $before = $lease.Expires
+    if (Renew-KnownDnsAnswers $state @($known,$changed)) { throw 'An address change skipped route reconciliation.' }
+    if ($lease.Expires -ne $before) { throw 'A rejected batch partially changed a lease.' }
+    if (-not (Renew-KnownDnsAnswers $state @($known))) { throw 'An unchanged answer caused route reconciliation.' }
+    if ((Get-Utc (Read-Json $StatePath).WildcardDns[0].Expires) -le (Get-Utc $before)) { throw 'The known lease was not renewed.' }
+} finally {
+    if ([IO.File]::Exists($StatePath)) { [IO.File]::Delete($StatePath) }
+}
 $rule.Enabled = $false
 Update-WildcardDns $configuration $state $answers
 if ($state.WildcardDns.Count) { throw 'A disabled wildcard retained routes.' }

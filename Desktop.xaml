@@ -74,7 +74,7 @@
             <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/>
           </Grid.RowDefinitions>
           <WrapPanel Margin="0,0,0,10">
-            <Button x:Name="ToggleDirect"/><Button x:Name="RefreshRoutes"/>
+            <Button x:Name="ToggleDirect"/><Button x:Name="RefreshRoutes"/><Button x:Name="RefreshAllRoutes"/>
             <Button x:Name="ImportRoutes"/><Button x:Name="ExportAll"/>
           </WrapPanel>
           <Grid Grid.Row="1" Margin="0,0,0,12">
@@ -121,6 +121,24 @@
               <TextBox x:Name="CommunityLookup" FlowDirection="LeftToRight" Margin="0,0,8,0"/>
             </DockPanel>
             <TextBlock x:Name="CommunityLookupResult" Margin="0,6,0,8" TextWrapping="Wrap"/>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+      <TabItem x:Name="RecoveryTab">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <StackPanel Margin="18" MaxWidth="720">
+            <Border Background="#F1F5FA" CornerRadius="5" Padding="14" Margin="0,0,0,14">
+              <StackPanel>
+                <TextBlock x:Name="RecoveryMonitorInfo" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                <TextBlock x:Name="RecoveryDnsInfo" Foreground="#41546C" Margin="0,6,0,0" TextWrapping="Wrap"/>
+              </StackPanel>
+            </Border>
+            <WrapPanel Margin="0,0,0,12">
+              <Button x:Name="RecoverMonitor" Style="{StaticResource PrimaryButton}"/>
+              <Button x:Name="ForceDnsRefresh"/>
+              <Button x:Name="ResetDns"/>
+            </WrapPanel>
+            <TextBlock x:Name="ResetDnsHint" Foreground="#41546C" TextWrapping="Wrap"/>
           </StackPanel>
         </ScrollViewer>
       </TabItem>

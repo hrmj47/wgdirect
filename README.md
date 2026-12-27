@@ -18,7 +18,7 @@ Setup starts with an empty destination list. WireGuard and a working user-owned 
 - Use **Export all** for the full destination list, including entries hidden by search. Select rows with Ctrl or Shift and use **Export selected** for a subset.
 - Use **Import routes** to open a WGDirect JSON export or a UTF-8 `.txt` file with one destination per line. Text entries start enabled and lines beginning with `#` are ignored. The preview lets you import all rows or pick individual ones. Import merges by destination and updates the enabled state of matching entries.
 - JSON exports preserve enabled states, wildcard and subnet rules, and an entered URL's scheme and port. URL paths and query strings are discarded when adding a route. The file contains destination rules only.
-- Static routes reconcile on import. With automatic startup enabled, the monitor resolves new exact domains in the background. **Refresh DNS** requests immediate resolution for all entries.
+- Static routes reconcile on import. With automatic startup enabled, the monitor resolves new exact domains in the background. **Quick DNS refresh** checks up to 16 enabled domains that are due. **Refresh all DNS** requests resolution for the full exact-domain list.
 
 ```powershell
 wgdirect export "C:\Users\YourName\Desktop\routes.json"
@@ -34,6 +34,10 @@ In **Community**, choose categories and save. The monitor downloads selected sou
 - The monitor adds routes when it sees matching Windows DNS responses. An application can start its first connection before the route is ready. An independent resolver may bypass Windows DNS observation.
 
 Use `wgdirect community` for status or `wgdirect community-refresh` to refresh. Use `wgdirect community-set "regional,finance,public,commerce,media,hosted"` to select categories or pass `none` to disable subscriptions.
+
+## Recovery
+
+Open **Recovery** to check the monitor and last DNS refresh. **Recover monitor** starts a new monitoring session and checks the current routes. **Force DNS refresh** checks the full exact-domain list. **Reset DNS and routes** clears WGDirect's cached addresses and rebuilds routes from your saved rules. The corresponding commands are `wgdirect recover`, `wgdirect refresh`, and `wgdirect reset-dns`.
 
 ## Routing behavior
 

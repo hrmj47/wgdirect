@@ -73,8 +73,8 @@ function Write-Log([string]$Message) {
     } catch { Write-Verbose 'Log file temporarily unavailable.' }
 }
 
-function Invoke-Locked([scriptblock]$Action, [int]$WaitMilliseconds = 20000) {
-    $path = Join-Path $Root 'backups\reconcile.lock'
+function Invoke-Locked([scriptblock]$Action, [int]$WaitMilliseconds = 20000, [string]$LockName = 'reconcile.lock') {
+    $path = Join-Path $Root "backups\$LockName"
     $wait = [Diagnostics.Stopwatch]::StartNew()
     $lock = $null
     do {
@@ -91,11 +91,33 @@ function Invoke-Locked([scriptblock]$Action, [int]$WaitMilliseconds = 20000) {
     try { & $Action } finally { $lock.Dispose() }
 }
 
+function Test-WorkLockHeld([string]$Name) {
+    $path = Join-Path $Root "backups\$Name"
+    try {
+        $file = [IO.File]::Open($path,'OpenOrCreate','ReadWrite','None')
+        $file.Dispose()
+        return $false
+    } catch [IO.IOException] {
+        if (($_.Exception.GetBaseException().HResult -band 0xFFFF) -notin 32,33) { throw }
+        return $true
+    }
+}
+
+function Test-DnsCommitWaiting { Test-WorkLockHeld 'dns-commit.lock' }
+
+function Invoke-DnsCommit([scriptblock]$CommitAction) {
+    # Give a DNS writer the next turn between monitor passes.
+    Invoke-Locked -LockName 'dns-commit.lock' -WaitMilliseconds 45000 -Action {
+        Invoke-Locked -WaitMilliseconds 45000 -Action $CommitAction
+    }
+}
+
 function New-State {
     [pscustomobject]@{
         Dns = @(); WildcardDns = @(); Entries = @(); LastRefresh = $null; LastReconcile = $null
         TunnelActive = $false; Ready = $false; TunnelIndex = 0; Physical = @()
         RouteCount = 0; LastTransition = $null; LastReason = ''; EndpointStatus = ''
+        DnsNetworkKey = ''; DnsRoutingDirty = $false; RoutingDeferred = $false; TunnelUnreadySince = $null
     }
 }
 
@@ -244,6 +266,25 @@ function Update-WildcardDns($Configuration,$State,$Observations,$Community = $nu
     $State | Add-Member -NotePropertyName WildcardDns -NotePropertyValue @($leases.Values) -Force
 }
 
+function Renew-KnownDnsAnswers($State,$Observations) {
+    $now = [DateTime]::UtcNow
+    $known = @{}
+    foreach ($lease in $State.WildcardDns) { $known["$($lease.Name)/$($lease.Type)"] = $lease }
+    $renew = @(foreach ($answer in $Observations) {
+        $lease = $known["$($answer.Name)/$($answer.Type)"]
+        if (-not $lease -or (Get-Utc $lease.Expires) -le $now -or
+            (($lease.Addresses | Sort-Object -Unique) -join ',') -ne (($answer.Addresses | Sort-Object -Unique) -join ',')) {
+            return $false
+        }
+        if ((Get-Utc $lease.Expires) -le $now.AddMinutes(9)) { $lease }
+    })
+    if ($renew.Count) {
+        foreach ($lease in $renew) { $lease.Expires = $now.AddMinutes(10).ToString('O') }
+        Save-Json $StatePath $State
+    }
+    return $true
+}
+
 function Get-Topology($Configuration) {
     $rows = [WGDirect.Native]::Routes()
     $interfaces = @{}
@@ -279,8 +320,8 @@ function Get-Topology($Configuration) {
     foreach ($gateway in $gatewayList) {
         $metricKey = '{0}:{1}' -f $gateway.Index,$gateway.Network.AddressFamily
         if ($metrics.ContainsKey($metricKey)) { continue }
-        $metric = [WGDirect.Native]::InterfaceMetric($gateway.Index, ($gateway.Network.AddressFamily -eq 'InterNetworkV6'))
-        $metrics[$metricKey] = $metric
+        $gatewayInterfaceMetric = [WGDirect.Native]::InterfaceMetric($gateway.Index, ($gateway.Network.AddressFamily -eq 'InterNetworkV6'))
+        $metrics[$metricKey] = $gatewayInterfaceMetric
     }
     $gateways = @($gatewayList | Sort-Object @{Expression={
         [uint64]$_.Metric + [uint64]$metrics[('{0}:{1}' -f $_.Index,$_.Network.AddressFamily)]
@@ -306,7 +347,24 @@ function Get-Topology($Configuration) {
 function Stop-ChildProcess([Diagnostics.Process]$Process) {
     if ($Process.WaitForExit(0)) { return }
     try { $Process.Kill() }
-    catch { if (-not $Process.WaitForExit(0)) { throw } }
+    catch { if (-not $Process.WaitForExit(250)) { throw } }
+}
+
+function Start-MonitorChild([string]$Command) {
+    $launch = New-Object Diagnostics.ProcessStartInfo
+    $launch.FileName = $PsExe
+    $launch.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+        (Join-Path $Root 'WGDirect.ps1') + '" ' + $Command
+    $launch.UseShellExecute = $false
+    $launch.CreateNoWindow = $true
+    [WGDirect.Native+MonitorChild]::new($launch)
+}
+
+function Get-DnsNetworkKey($Topology) {
+    $gateways = @($Topology.Physical | ForEach-Object {
+        "$($_.Family)/$($_.Index)/$($_.Hop)/$($_.Dns -join ',')"
+    }) -join '|'
+    "$($Topology.Ready)/$($Topology.Tunnel -join ',')/$gateways"
 }
 
 function Get-Endpoints($Configuration) {
@@ -319,9 +377,11 @@ function Get-Endpoints($Configuration) {
     $command.RedirectStandardError = $true
     $process = [Diagnostics.Process]::Start($command)
     try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        [void]$process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit(3000)) { Stop-ChildProcess $process; return }
         if ($process.ExitCode -ne 0) { return }
-        foreach ($line in ($process.StandardOutput.ReadToEnd() -split '\r?\n')) {
+        foreach ($line in ($output.GetAwaiter().GetResult() -split '\r?\n')) {
             if ($line -match '\s(?<address>\[[0-9a-fA-F:%]+\]|[0-9.]+):\d+$') {
                 [Net.IPAddress]::Parse(($Matches.address.Trim('[',']') -split '%')[0])
             }
@@ -408,8 +468,32 @@ function Invoke-Reconcile($Configuration,$State,[string]$Reason,$Observations = 
     $references = @{}
     $endpoints = @()
     if ($Configuration.Enabled -and $topology.Ready -and $topology.Physical.Count) {
-        $endpoints = @(Get-Endpoints $Configuration)
+        $endpoints = @(Get-Endpoints $Configuration | Where-Object { $_ })
     }
+    $waitingForTunnel = $false
+    if ($Configuration.Enabled -and $topology.Active -and -not $topology.Ready -and $State.Ready) {
+        if (-not $State.TunnelUnreadySince) {
+            $State | Add-Member -NotePropertyName TunnelUnreadySince -NotePropertyValue ([DateTime]::UtcNow.ToString('O')) -Force
+        }
+        $waitingForTunnel = (Get-Utc $State.TunnelUnreadySince).AddSeconds(6) -gt [DateTime]::UtcNow
+    } else {
+        $State | Add-Member -NotePropertyName TunnelUnreadySince -NotePropertyValue $null -Force
+    }
+    if ($waitingForTunnel -or ($Configuration.Enabled -and $topology.Ready -and (-not $topology.Physical.Count -or -not $endpoints.Count))) {
+        if (-not $State.RoutingDeferred) { Write-Log 'Waiting for a stable WireGuard interface, gateway, and peer endpoints before changing routes.' }
+        $State | Add-Member -NotePropertyName RoutingDeferred -NotePropertyValue $true -Force
+        $State.EndpointStatus = 'Waiting for network transition'
+        Save-Json $StatePath $State
+        return
+    }
+    $networkKey = Get-DnsNetworkKey $topology
+    if ($State.DnsNetworkKey -and $State.DnsNetworkKey -ne $networkKey -and $topology.Ready) {
+        $due = [DateTime]::UtcNow.ToString('O')
+        foreach ($record in $State.Dns) { $record.NextAttempt = $due }
+        Write-Log 'Network changed. Cached domains are due for DNS refresh.'
+    }
+    $State | Add-Member -NotePropertyName DnsNetworkKey -NotePropertyValue $networkKey -Force
+    $State | Add-Member -NotePropertyName RoutingDeferred -NotePropertyValue $false -Force
     $entries = @($Configuration.Entries | Where-Object { $_ })
     if ($community) { $entries += [pscustomobject]@{ Key='Community subscriptions'; Kind='Community'; Enabled=$true } }
     $dnsByKey = @{}
@@ -501,7 +585,7 @@ function Invoke-Reconcile($Configuration,$State,[string]$Reason,$Observations = 
                     $result = 'Route creation failed: ' + $_.Exception.GetBaseException().Message
                 }
             }
-            if ($isOwned) {
+            if ($isOwned -and ($result -ne 'Existing direct route' -or $create.ContainsKey($prefix))) {
                 $effective = [WGDirect.Native]::Best($prefix.Split('/')[0])
                 $result = 'Managed route not selected'
                 if ($effective -and (Test-SameRoute $effective $route)) { $result='Direct verified' }
@@ -528,6 +612,7 @@ function Invoke-Reconcile($Configuration,$State,[string]$Reason,$Observations = 
     $State.LastReason = $Reason
     $State.EndpointStatus = if ($endpoints.Count) { 'Peer endpoints checked' } else { 'Peer endpoints not required or unavailable' }
     if ($transition) { $State.LastTransition = $State.LastReconcile }
+    $State | Add-Member -NotePropertyName DnsRoutingDirty -NotePropertyValue $false -Force
     if ($transition -or $oldCount -ne $owned.Count -or $Reason -notin 'Network event','Fallback timer') {
         Write-Log ("{0}: tunnel={1} ready={2} global={3} routes={4} elapsed={5}ms" -f
             $Reason,$topology.Active,$topology.Ready,$Configuration.Enabled,$owned.Count,$watch.ElapsedMilliseconds)
@@ -535,17 +620,21 @@ function Invoke-Reconcile($Configuration,$State,[string]$Reason,$Observations = 
     Save-Json $StatePath $State
 }
 
-function Invoke-DnsRefresh([bool]$Force, [string[]]$Only = @()) {
+function Invoke-DnsRefresh([bool]$Force, [string[]]$Only = @(), [switch]$Quick) {
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        try { Invoke-DnsRefreshPass $Force $Only -Quick:$Quick; return }
+        catch [OperationCanceledException] {
+            if ($attempt -eq 1) { throw }
+            Start-Sleep -Milliseconds 750
+        }
+    }
+}
+
+function Invoke-DnsRefreshPass([bool]$Force, [string[]]$Only, [switch]$Quick) {
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
     $configuration = Read-Json $ConfigPath
     $state = Read-Json $StatePath (New-State)
     $now = [DateTime]::UtcNow
-    $index = 0
-    if ($configuration.DnsMode -eq 'Physical') {
-        $topology = Get-Topology $configuration
-        $first = @($topology.Physical | Select-Object -First 1)
-        if (-not $first.Count) { Write-Log 'Physical DNS refresh postponed: no physical default gateway.'; return }
-        $index = $first[0].Index
-    }
     $cachedByKey = @{}
     foreach ($record in $state.Dns) { $cachedByKey[$record.Key] = $record }
     $requests = @{}
@@ -555,29 +644,54 @@ function Invoke-DnsRefresh([bool]$Force, [string[]]$Only = @()) {
         if (-not $Force -and $cached -and (Get-Utc $cached.NextAttempt) -gt $now) { continue }
         [pscustomobject]@{ Entry=$entry; LastAttempt=(Get-Utc $cached.Attempt) }
     })
-    if (-not $Force) { $due = @($due | Sort-Object LastAttempt | Select-Object -First 24) }
+    $dueCount = $due.Count
+    if (-not $Force) {
+        $batchSize = if ($Quick) { 16 } else { 48 }
+        $due = @($due | Sort-Object LastAttempt | Select-Object -First $batchSize)
+    }
     foreach ($item in $due) {
         $entry = $item.Entry
         $requests[$entry.Key] = @($entry.Key)
         if ($configuration.DiscoverWww -and -not $entry.Key.StartsWith('www.')) { $requests[$entry.Key] += 'www.' + $entry.Key }
     }
-    if (-not $requests.Count) { return }
+    if (-not $requests.Count) {
+        if ($Quick) { Write-Output 'All enabled DNS entries are up to date.' }
+        return
+    }
+    $topology = Get-Topology $configuration
+    $networkKey = Get-DnsNetworkKey $topology
+    $index = 0
+    if ($configuration.DnsMode -eq 'Physical') {
+        $gateway = $topology.Physical | Select-Object -First 1
+        if (-not $gateway) { throw [OperationCanceledException]::new('Waiting for a physical network before refreshing DNS.') }
+        $index = $gateway.Index
+    }
     $names = @($requests.Values | ForEach-Object { $_ } | Sort-Object -Unique)
     $answers = @{}
     foreach ($reply in [WGDirect.Native]::ResolveMany([string[]]$names,$index)) {
         $answers["$($reply.Name)/$($reply.Type)"] = $reply
     }
-    Invoke-Locked {
+    $lookupMs = $elapsed.ElapsedMilliseconds
+    Invoke-DnsCommit {
         $current = Read-Json $ConfigPath
-        if ($current.DnsMode -ne $configuration.DnsMode -or $current.DiscoverWww -ne $configuration.DiscoverWww) { return }
-        if ($index) {
-            $currentGateway = @( (Get-Topology $current).Physical | Select-Object -First 1 )
-            if (-not $currentGateway.Count -or $currentGateway[0].Index -ne $index) { return }
+        if ($current.DnsMode -ne $configuration.DnsMode -or $current.DiscoverWww -ne $configuration.DiscoverWww -or
+            (Get-DnsNetworkKey (Get-Topology $current)) -ne $networkKey) {
+            throw [OperationCanceledException]::new('The network or DNS settings changed during refresh. Please retry once connected.')
         }
         $latest = Read-Json $StatePath (New-State)
+        $configured = @{}
+        foreach ($entry in $current.Entries) { $configured[$entry.Key] = $entry }
+        $latestDns = @{}
+        foreach ($record in $latest.Dns) {
+            if ($configured.ContainsKey($record.Key)) { $latestDns[$record.Key] = $record }
+        }
+        $previousRoutes = @{}
+        foreach ($entry in $latest.Entries) { $previousRoutes[$entry.Key] = $entry }
+        $routesChanged = -not $current.Startup -or -not $latest.Ready -or
+            (Get-Utc $latest.LastReconcile) -lt [DateTime]::UtcNow.AddSeconds(-30)
         foreach ($key in $requests.Keys) {
-            if ($key -notin $current.Entries.Key) { continue }
-            $prior = $latest.Dns | Where-Object Key -eq $key | Select-Object -First 1
+            if (-not $configured.ContainsKey($key)) { continue }
+            $prior = $latestDns[$key]
             if ($prior -and (Get-Utc $prior.Attempt) -gt $now) { continue }
             $families = @()
             $interval = [int]$current.RefreshSeconds
@@ -606,10 +720,22 @@ function Invoke-DnsRefresh([bool]$Force, [string[]]$Only = @()) {
             $record = [pscustomobject]@{ Key=$key; Attempt=$now.ToString('O'); LastResolved=$lastResolved
                 NextAttempt=$now.AddSeconds($interval).ToString('O'); Families=$families
                 Addresses=@($families | ForEach-Object Addresses | Sort-Object -Unique) }
-            $latest.Dns = @($latest.Dns | Where-Object { $_.Key -ne $key -and $_.Key -in $current.Entries.Key }) + @($record)
+            $latestDns[$key] = $record
+            if ($configured[$key].Enabled -and
+                (-not $previousRoutes.ContainsKey($key) -or
+                 ($record.Addresses -join ',') -ne (($previousRoutes[$key].Addresses | Sort-Object -Unique) -join ','))) {
+                $routesChanged = $true
+            }
         }
+        $latest.Dns = @($latestDns.Values)
         $latest.LastRefresh = [DateTime]::UtcNow.ToString('O')
-        Invoke-Reconcile $current $latest 'DNS refresh'
+        if ($routesChanged) { $latest | Add-Member -NotePropertyName DnsRoutingDirty -NotePropertyValue $true -Force }
+        if ($routesChanged -and (-not $current.Startup -or -not (Test-WorkLockHeld 'monitor.lock'))) {
+            Invoke-Reconcile $current $latest 'DNS refresh'
+        }
+        else { Save-Json $StatePath $latest }
+        if ($Force) { Write-Log "Manual DNS refresh: $($requests.Count) domains, lookup=$($lookupMs)ms total=$($elapsed.ElapsedMilliseconds)ms." }
+        if ($Quick) { Write-Output "Refreshed $($requests.Count) of $dueCount due domains." }
     }
 }
 
@@ -618,28 +744,31 @@ function Start-NetworkMonitor {
     try { $workerLock = [IO.File]::Open((Join-Path $Root 'backups\monitor.lock'),'OpenOrCreate','ReadWrite','None') }
     catch [IO.IOException] { return }
     $watcher = $null
+    $watchdog = $null
     $dnsWorker = $null
     $communityWorker = $null
-    $communityStarted = [DateTime]::MinValue
+    $communityDeadline = 0L
     $previousCommunity = ''
     $nextCommunityCheck = [DateTime]::MinValue
     $dnsTrace = $null
     $nextDnsTrace = [DateTime]::MinValue
     $pendingDns = @{}
     try {
+        $watchdog = [WGDirect.Native+MonitorWatchdog]::new($Log,75000)
         $watcher = New-Object WGDirect.Native+Watcher
         $reason = 'Monitor startup'
         $nextScan = [DateTime]::MinValue
-        $dnsStarted = [DateTime]::MinValue
+        $dnsDeadline = 0L
+        $nextDnsCheck = 0L
         $waitingForLock = $false
+        $lastNativeError = [DateTime]::MinValue
         Write-Log 'Listening for native Windows route and interface notifications.'
         while ($true) {
             try {
-                if ($dnsWorker -and ($dnsWorker.WaitForExit(0) -or $dnsStarted.AddSeconds(100) -lt [DateTime]::UtcNow)) {
-                    if (-not $dnsWorker.WaitForExit(0)) {
-                        Stop-ChildProcess $dnsWorker
-                        Write-Log 'DNS worker exceeded its time limit.'
-                    }
+                $watchdog.Progress('polling network and DNS state')
+                $activeTime = [WGDirect.Native]::ActiveMilliseconds()
+                if ($dnsWorker -and ($dnsWorker.HasExited -or $activeTime -ge $dnsDeadline)) {
+                    if (-not $dnsWorker.HasExited) { Write-Log 'DNS worker exceeded its active time limit. Its job will close.' }
                     $dnsWorker.Dispose()
                     $dnsWorker = $null
                 }
@@ -651,17 +780,15 @@ function Start-NetworkMonitor {
                     $reason = 'Community sources changed'
                     $previousCommunity = $communityKey
                 }
-                if ($communityWorker -and ($communityWorker.WaitForExit(0) -or $communityStarted.AddMinutes(8) -lt [DateTime]::UtcNow)) {
-                    Stop-ChildProcess $communityWorker
+                if ($communityWorker -and ($communityWorker.HasExited -or $activeTime -ge $communityDeadline)) {
                     $communityWorker.Dispose()
                     $communityWorker = $null
                 }
                 if (-not $communityWorker -and $configuration.Enabled -and $configuration.Community.Count -and
                     $status.Ready -and [DateTime]::UtcNow -ge $nextCommunityCheck) {
-                    $communityStarted = [DateTime]::UtcNow
-                    $nextCommunityCheck = $communityStarted.AddMinutes(5)
-                    $communityWorker = Start-Process $PsExe -ArgumentList ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
-                        (Join-Path $Root 'WGDirect.ps1') + '" community-internal') -WindowStyle Hidden -PassThru
+                    $nextCommunityCheck = [DateTime]::UtcNow.AddMinutes(5)
+                    $communityDeadline = $activeTime + 480000
+                    $communityWorker = Start-MonitorChild 'community-internal'
                 }
                 $suffixes = [string[]]@($configuration.Entries |
                     Where-Object { $configuration.Enabled -and $_.Enabled -and $_.Kind -eq 'Wildcard' } |
@@ -685,11 +812,24 @@ function Start-NetworkMonitor {
                         if (-not $reason) { $reason = 'Wildcard DNS' }
                     }
                 }
+                if ($watcher.Wait(0)) { $reason = 'Network event' }
+                if ($reason -in $null,'Wildcard DNS' -and $status.DnsRoutingDirty -and -not $status.RoutingDeferred) { $reason = 'DNS addresses changed' }
                 if ($reason -or [DateTime]::UtcNow -ge $nextScan) {
+                    $networkBefore = $status.DnsNetworkKey
+                    if (Test-DnsCommitWaiting) {
+                        Start-Sleep -Milliseconds 250
+                        continue
+                    }
                     if (-not $reason) { $reason = 'Fallback timer' }
                     try {
-                        Invoke-Locked -WaitMilliseconds 0 -Action {
-                            Invoke-Reconcile (Read-Json $ConfigPath) (Read-Json $StatePath (New-State)) $reason @($pendingDns.Values)
+                        $watchdog.Progress("reconciling routes for $reason")
+                        $reconciled = Invoke-Locked -WaitMilliseconds 0 -Action {
+                            $latestConfig = Read-Json $ConfigPath
+                            $latestState = Read-Json $StatePath (New-State)
+                            if ($reason -eq 'Wildcard DNS' -and $latestConfig.Enabled -and [DateTime]::UtcNow -lt $nextScan -and
+                                (Renew-KnownDnsAnswers $latestState @($pendingDns.Values))) { return $false }
+                            Invoke-Reconcile $latestConfig $latestState $reason @($pendingDns.Values)
+                            return $true
                         }
                     } catch [TimeoutException] {
                         if (-not $waitingForLock) {
@@ -702,43 +842,50 @@ function Start-NetworkMonitor {
                     $pendingDns.Clear()
                     $waitingForLock = $false
                     $status = Read-Json $StatePath (New-State)
-                    $nextScan = [DateTime]::UtcNow.AddSeconds(25)
+                    if ($status.DnsNetworkKey -ne $networkBefore) { $nextDnsCheck = 0L }
+                    if ($reconciled) {
+                        $delay = if ($status.RoutingDeferred) { 2 } else { 25 }
+                        $nextScan = [DateTime]::UtcNow.AddSeconds($delay)
+                    }
                     $reason = $null
                 }
-                if (-not $dnsWorker -and $configuration.Enabled -and $status.Ready -and
-                    $dnsStarted.AddSeconds(25) -lt [DateTime]::UtcNow) {
+                if (-not $dnsWorker -and $configuration.Enabled -and $status.Ready -and -not $status.RoutingDeferred -and
+                    $activeTime -ge $nextDnsCheck) {
                     $due = @($configuration.Entries | Where-Object { $_.Kind -eq 'Domain' -and $_.Enabled } | Where-Object {
                         $key = $_.Key
                         -not @($status.Dns | Where-Object { $_.Key -eq $key -and (Get-Utc $_.NextAttempt) -gt [DateTime]::UtcNow }).Count
                     })
                     if ($due.Count) {
-                        $dnsStarted = [DateTime]::UtcNow
-                        $dnsWorker = Start-Process $PsExe -ArgumentList ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
-                            (Join-Path $Root 'WGDirect.ps1') + '" refresh-internal') -WindowStyle Hidden -PassThru
+                        $nextDnsCheck = $activeTime + 25000
+                        $dnsDeadline = $activeTime + 100000
+                        $dnsWorker = Start-MonitorChild 'refresh-internal'
                     }
                 }
                 $eventWait = if ($dnsTrace) { 500 } else { 1000 }
                 if ($watcher.Wait($eventWait)) {
                     Start-Sleep -Milliseconds 180
-                    while ($watcher.Wait(0)) {}
+                    [void]$watcher.Wait(0)
                     $reason = 'Network event'
                 }
-            } catch [IO.IOException] {
-                Write-Log 'Monitor will retry a temporary file-sharing error.'
-                $reason = 'File retry'
-                Start-Sleep -Milliseconds 280
+            } catch {
+                $failure = $_.Exception.GetBaseException()
+                if ($failure -isnot [IO.IOException] -and $failure -isnot [ComponentModel.Win32Exception] -and
+                    $failure -isnot [UnauthorizedAccessException]) { throw }
+                if ([DateTime]::UtcNow -ge $lastNativeError.AddSeconds(30)) {
+                    Write-Log ("Monitor will retry {0}. {1}" -f $failure.GetType().Name,$failure.Message)
+                    $lastNativeError = [DateTime]::UtcNow
+                }
+                $reason = 'Windows operation retry'
+                Start-Sleep -Milliseconds 750
             }
         }
     } finally {
+        if ($dnsWorker) { $dnsWorker.Dispose() }
+        if ($communityWorker) { $communityWorker.Dispose() }
         if ($dnsTrace) { $dnsTrace.Dispose() }
         if ($watcher) { $watcher.Dispose() }
-        if ($dnsWorker) {
-            try { Stop-ChildProcess $dnsWorker } finally { $dnsWorker.Dispose() }
-        }
-        if ($communityWorker) {
-            try { Stop-ChildProcess $communityWorker } finally { $communityWorker.Dispose() }
-        }
         $workerLock.Dispose()
+        if ($watchdog) { $watchdog.Dispose() }
     }
 }
 
@@ -747,9 +894,10 @@ function Set-MonitorStartup([bool]$Enable) {
         $action = New-ScheduledTaskAction -Execute $PsExe -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
             (Join-Path $Root 'WGDirect.ps1') + '" worker')
         $taskOptions = @{MultipleInstances='IgnoreNew'; AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true
-            StartWhenAvailable=$true; ExecutionTimeLimit=[TimeSpan]::Zero; RestartCount=3; RestartInterval=(New-TimeSpan -Minutes 1)}
+            StartWhenAvailable=$true; ExecutionTimeLimit=[TimeSpan]::Zero; RestartCount=6; RestartInterval=(New-TimeSpan -Minutes 1)}
         $settings = New-ScheduledTaskSettingsSet @taskOptions
-        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings -User SYSTEM -RunLevel Highest -Description 'Reconciles WireGuard Direct Manager exclusions on Windows network changes.' -Force | Out-Null
+        $triggers = @((New-ScheduledTaskTrigger -AtStartup),(New-ScheduledTaskTrigger -AtLogOn))
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -Settings $settings -User SYSTEM -RunLevel Highest -Description 'Reconciles WireGuard Direct Manager exclusions on Windows network changes.' -Force | Out-Null
         Start-ScheduledTask -TaskName $TaskName
     } else {
         if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
@@ -757,5 +905,33 @@ function Set-MonitorStartup([bool]$Enable) {
             Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
         }
         [WGDirect.DnsWatcher]::StopOrphan()
+    }
+}
+
+function Invoke-Recovery([switch]$Reset) {
+    Invoke-Locked -LockName 'recovery.lock' -WaitMilliseconds 0 -Action {
+        try {
+            $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            if ($task.State -eq 'Running') { Stop-ScheduledTask -TaskName $TaskName }
+            Invoke-Locked -WaitMilliseconds 30000 -Action {
+                $configuration = Read-Json $ConfigPath
+                $status = Read-Json $StatePath (New-State)
+                if ($Reset) {
+                    $status.Dns = @()
+                    $status.WildcardDns = @()
+                    $status.LastRefresh = $null
+                    $status | Add-Member -NotePropertyName DnsRoutingDirty -NotePropertyValue $true -Force
+                }
+                $reason = if ($Reset) { 'Reset DNS cache and routes' } else { 'Manual monitor recovery' }
+                Invoke-Reconcile $configuration $status $reason
+            }
+            if ($Reset) { Invoke-DnsRefresh $true }
+        } finally {
+            if ((Read-Json $ConfigPath).Startup) {
+                $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+                if (-not $task -or $task.State -eq 'Disabled') { Set-MonitorStartup $true }
+                elseif ($task.State -ne 'Running') { Start-ScheduledTask -TaskName $TaskName }
+            }
+        }
     }
 }

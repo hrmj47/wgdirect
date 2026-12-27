@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -208,10 +210,102 @@ namespace WGDirect {
             }
         }
 
+        [DllImport("kernel32.dll")] private static extern bool QueryUnbiasedInterruptTime(out ulong ticks);
+        public static long ActiveMilliseconds() {
+            ulong ticks;
+            if (QueryUnbiasedInterruptTime(out ticks)) return (long)(ticks / 10000);
+            return (long)(Stopwatch.GetTimestamp() * (1000.0 / Stopwatch.Frequency));
+        }
+
+        public sealed class MonitorWatchdog : IDisposable {
+            private readonly Timer timer;
+            private readonly string log;
+            private readonly int timeout;
+            private long lastProgress;
+            private volatile string stage;
+
+            public MonitorWatchdog(string logPath, int timeoutMilliseconds) {
+                log = logPath;
+                timeout = timeoutMilliseconds;
+                Progress("starting monitor");
+                timer = new Timer(Check, null, 2000, 2000);
+            }
+
+            public void Progress(string currentStage) {
+                stage = currentStage;
+                Interlocked.Exchange(ref lastProgress, ActiveMilliseconds());
+            }
+
+            private void Check(object ignored) {
+                if (ActiveMilliseconds() - Interlocked.Read(ref lastProgress) < timeout) return;
+                try { File.AppendAllText(log, DateTime.UtcNow.ToString("O") + " Monitor stalled while " + stage + ". Restarting." + Environment.NewLine); }
+                catch (IOException) {}
+                catch (UnauthorizedAccessException) {}
+                Environment.Exit(1);
+            }
+
+            public void Dispose() { timer.Dispose(); }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JobLimits {
+            public long ProcessTime, JobTime;
+            public uint Flags;
+            public UIntPtr MinimumWorkingSet, MaximumWorkingSet;
+            public uint ActiveProcesses;
+            public UIntPtr Affinity;
+            public uint Priority, Scheduling;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ExtendedJobLimits {
+            public JobLimits Basic;
+            public ulong ReadOperations, WriteOperations, OtherOperations, ReadBytes, WriteBytes, OtherBytes;
+            public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetInformationJobObject(
+            IntPtr job, int infoClass, ref ExtendedJobLimits limits, uint length);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+        [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+
+        public sealed class MonitorChild : IDisposable {
+            private IntPtr job;
+            private Process process;
+
+            public MonitorChild(ProcessStartInfo command) {
+                job = CreateJobObject(IntPtr.Zero, null);
+                if (job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                try {
+                    var limits = new ExtendedJobLimits { Basic = new JobLimits { Flags = 0x2000 } }; // Kill on job close.
+                    if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf(typeof(ExtendedJobLimits))))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    process = Process.Start(command);
+                    if (!AssignProcessToJobObject(job, process.Handle)) {
+                        int error = Marshal.GetLastWin32Error();
+                        if (!process.WaitForExit(200)) {
+                            try { process.Kill(); }
+                            catch (Win32Exception) { if (!process.WaitForExit(200)) throw; }
+                            throw new Win32Exception(error);
+                        }
+                    }
+                } catch {
+                    Dispose();
+                    throw;
+                }
+            }
+
+            public bool HasExited { get { return process.WaitForExit(0); } }
+
+            public void Dispose() {
+                if (job != IntPtr.Zero) { CloseHandle(job); job = IntPtr.Zero; }
+                if (process != null) { process.Dispose(); process = null; }
+            }
+        }
+
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct DnsRequest {
             public uint Version;
-            [MarshalAs(UnmanagedType.LPWStr)] public string Name;
+            public IntPtr Name;
             public ushort Type;
             public ulong Options;
             public IntPtr Servers;
@@ -224,7 +318,13 @@ namespace WGDirect {
             public ulong Options;
             public IntPtr Records, Reserved;
         }
-        [DllImport("dnsapi.dll")] private static extern int DnsQueryEx(ref DnsRequest request, ref DnsResult result, IntPtr cancel);
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void DnsCompletion(IntPtr context, IntPtr result);
+        private static readonly DnsCompletion QueryCompleted = (context, result) =>
+            ((PendingDnsQuery)GCHandle.FromIntPtr(context).Target).Complete();
+        private static readonly IntPtr DnsCallback = Marshal.GetFunctionPointerForDelegate(QueryCompleted);
+        [DllImport("dnsapi.dll")] private static extern int DnsQueryEx(ref DnsRequest request, IntPtr result, IntPtr cancel);
+        [DllImport("dnsapi.dll")] private static extern int DnsCancelQuery(IntPtr cancel);
         [DllImport("dnsapi.dll")] private static extern void DnsRecordListFree(IntPtr records, int freeType);
 
         public sealed class DnsRecord {
@@ -235,14 +335,67 @@ namespace WGDirect {
             public int Status;
             public DnsRecord[] Records;
         }
-        public static DnsAnswer Query(string hostname, ushort type, uint index) {
-            var request = new DnsRequest { Version = 1, Name = hostname, Type = type, InterfaceIndex = index,
-                Options = index == 0 ? 0x8A0UL : 0x9E8UL };
-            var result = new DnsResult { Version = 1 };
-            int status = DnsQueryEx(ref request, ref result, IntPtr.Zero);
-            var records = new List<DnsRecord>();
+        private sealed class PendingDnsQuery {
+            public readonly IntPtr Name, Result, Cancel;
+            public readonly ManualResetEvent Finished = new ManualResetEvent(false);
+            public readonly GCHandle Context;
+            private int references = 2; // Caller and completion callback.
+
+            public PendingDnsQuery(string hostname) {
+                Name = Marshal.StringToHGlobalUni(hostname);
+                Result = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(DnsResult)));
+                Cancel = Marshal.AllocHGlobal(32);
+                Marshal.StructureToPtr(new DnsResult { Version = 1 }, Result, false);
+                Marshal.Copy(new byte[32], 0, Cancel, 32);
+                Context = GCHandle.Alloc(this);
+            }
+
+            public DnsResult ReadResult() { return (DnsResult)Marshal.PtrToStructure(Result, typeof(DnsResult)); }
+
+            public void Complete() {
+                try { Finished.Set(); }
+                finally { Release(); }
+            }
+
+            public void Release() {
+                if (Interlocked.Decrement(ref references) != 0) return;
+                IntPtr records = ReadResult().Records;
+                if (records != IntPtr.Zero) DnsRecordListFree(records, 1);
+                Context.Free();
+                Finished.Dispose();
+                Marshal.FreeHGlobal(Cancel);
+                Marshal.FreeHGlobal(Result);
+                Marshal.FreeHGlobal(Name);
+            }
+        }
+
+        private static DnsAnswer Query(string hostname, ushort type, uint index, int timeout) {
+            const int pending = 9506;
+            const int timedOut = 1460;
+            var query = new PendingDnsQuery(hostname);
+            bool callbackExpected = false;
             try {
-                for (IntPtr record = result.Records; record != IntPtr.Zero; record = Marshal.ReadIntPtr(record)) {
+                var request = new DnsRequest { Version = 1, Name = query.Name, Type = type, InterfaceIndex = index,
+                    Options = index == 0 ? 0x8A0UL : 0x9E8UL, Callback = DnsCallback, Context = GCHandle.ToIntPtr(query.Context) };
+                int status = DnsQueryEx(ref request, query.Result, query.Cancel);
+                callbackExpected = status == pending;
+                if (callbackExpected && !query.Finished.WaitOne(timeout)) {
+                    DnsCancelQuery(query.Cancel);
+                    // Even if Windows delays cancellation, the callback retains the native buffers.
+                    return new DnsAnswer { Status = timedOut, Records = new DnsRecord[0] };
+                }
+                DnsResult result = query.ReadResult();
+                return ReadDnsAnswer(callbackExpected ? (int)result.Status : status, result.Records);
+            } finally {
+                if (!callbackExpected) query.Release();
+                query.Release();
+            }
+        }
+
+        private static DnsAnswer ReadDnsAnswer(int status, IntPtr recordsHead) {
+            var records = new List<DnsRecord>();
+            if (status == 0) {
+                for (IntPtr record = recordsHead; record != IntPtr.Zero; record = Marshal.ReadIntPtr(record)) {
                     int recordType = Marshal.ReadInt16(record, 16);
                     if (recordType != 1 && recordType != 5 && recordType != 28) continue;
                     if ((Marshal.ReadInt32(record, 20) & 3) != 1) continue; // Answer section only.
@@ -256,7 +409,7 @@ namespace WGDirect {
                     records.Add(new DnsRecord { Name = Marshal.PtrToStringUni(Marshal.ReadIntPtr(record, 8)),
                         Value = value, Type = recordType, Ttl = Marshal.ReadInt32(record, 24) });
                 }
-            } finally { if (result.Records != IntPtr.Zero) DnsRecordListFree(result.Records, 1); }
+            }
             return new DnsAnswer { Status = status, Records = records.ToArray() };
         }
 
@@ -271,8 +424,11 @@ namespace WGDirect {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name };
             string current = name;
             int status = 9501, ttl = Int32.MaxValue;
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
             for (int query = 0; query < 8; query++) {
-                DnsAnswer answer = Query(current + ".", (ushort)type, index);
+                int remaining = 3000 - (int)elapsed.ElapsedMilliseconds;
+                if (remaining <= 0) { status = 1460; break; }
+                DnsAnswer answer = Query(current + ".", (ushort)type, index, remaining);
                 status = answer.Status;
                 if (status != 0) break;
                 string queried = current;
@@ -301,7 +457,8 @@ namespace WGDirect {
 
         public static Resolution[] ResolveMany(string[] names, uint index) {
             var answers = new Resolution[names.Length * 2];
-            Parallel.For(0, answers.Length, new ParallelOptions { MaxDegreeOfParallelism = 8 },
+            // Keep slow DNS replies from serializing the refresh across the whole list.
+            Parallel.For(0, answers.Length, new ParallelOptions { MaxDegreeOfParallelism = 24 },
                 i => answers[i] = Resolve(names[i / 2], i % 2 == 0 ? 1 : 28, index));
             return answers;
         }

@@ -75,7 +75,8 @@ function Get-SelectedRoute { $ui.Routes.SelectedItem }
 
 function Update-Buttons {
     $idle = $null -eq $script:running
-    foreach ($name in 'ToggleDirect','RefreshRoutes','AddDestination','ImportRoutes','SaveSettings','OpenLog','Restore') { $ui[$name].IsEnabled = $idle }
+    foreach ($name in 'ToggleDirect','RefreshRoutes','RefreshAllRoutes','RecoverMonitor','ForceDnsRefresh','ResetDns',
+        'AddDestination','ImportRoutes','SaveSettings','OpenLog','Restore') { $ui[$name].IsEnabled = $idle }
     foreach ($name in 'ToggleEntry','RemoveEntry','TestEntry') { $ui[$name].IsEnabled = $idle -and $ui.Routes.SelectedItems.Count -eq 1 }
     $ui.ExportAll.IsEnabled = $idle -and $script:configuration.Entries.Count -gt 0
     $ui.ExportSelected.IsEnabled = $idle -and $ui.Routes.SelectedItems.Count -gt 0
@@ -137,6 +138,11 @@ function Refresh-View {
         elseif (([DateTime]::UtcNow - (Get-Utc $snapshot.LastReconcile)).TotalSeconds -gt 90) { T 'Stale' }
         elseif ($snapshot.Ready) { T 'Connected' } else { T 'Disconnected' }
     $ui.Summary.Text = "$([char]0x2066)$($cfg.Tunnel)$([char]0x2069)  |  $connection  |  $direct  |  $((T 'Count') -f $snapshot.RouteCount)"
+    $ui.RecoveryMonitorInfo.Text = if (-not $cfg.Startup) { T 'RecoveryMonitorOff' }
+        elseif ($SmokeTest -or (Test-WorkLockHeld 'monitor.lock')) { T 'RecoveryMonitorRunning' }
+        else { T 'RecoveryMonitorStopped' }
+    $refreshTime = if ($snapshot.LastRefresh) { (Get-Utc $snapshot.LastRefresh).ToLocalTime().ToString('g') } else { T 'RecoveryNoRefresh' }
+    $ui.RecoveryDnsInfo.Text = (T 'RecoveryLastRefresh') -f $refreshTime
     $ui.ToggleDirect.Content = if ($cfg.Enabled) { T 'ToggleOff' } else { T 'ToggleOn' }
     $filter = $ui.Search.Text.Trim()
     $statusByKey = @{}
@@ -177,13 +183,14 @@ function Set-Language([string]$Code) {
     $ui.Layout.FlowDirection = if ($Code -eq 'fa') { 'RightToLeft' } else { 'LeftToRight' }
     $window.Title=T 'Title'
     $ui.Heading.Text=if ($Setup) { T 'SetupTitle' } else { T 'Title' }
-    foreach ($name in 'RoutesTab','SettingsTab','CommunityTab') { $ui[$name].Header=T $name }
+    foreach ($name in 'RoutesTab','SettingsTab','CommunityTab','RecoveryTab') { $ui[$name].Header=T $name }
     foreach ($group in $script:CommunityCatalog.Keys) {
         $script:communityCards[$group].Option.Content = T "Community-$group"
     }
     $ui.CommunityIntro.Text = T 'CommunityIntro'
-    foreach ($name in 'AddDestination','RefreshRoutes','ImportRoutes','ExportAll','ExportSelected','ToggleEntry','RemoveEntry','TestEntry','SaveSettings','OpenLog','Restore',
-        'CommunitySave','CommunityRefresh','CommunitySearch','CommunityLookupLabel',
+    $ui.ResetDnsHint.Text = T 'ResetDnsHint'
+    foreach ($name in 'AddDestination','RefreshRoutes','RefreshAllRoutes','ImportRoutes','ExportAll','ExportSelected','ToggleEntry','RemoveEntry','TestEntry','SaveSettings','OpenLog','Restore',
+        'CommunitySave','CommunityRefresh','CommunitySearch','CommunityLookupLabel','RecoverMonitor','ForceDnsRefresh','ResetDns',
         'DestinationLabel','SearchLabel','DnsLabel','IntervalLabel','Startup','DiscoverWww','TunnelLabel','InitialLabel','SetupDirect','InstallButton','RescanButton') {
         $ui[$name].Content=T $name
     }
@@ -337,7 +344,14 @@ $ui.ToggleDirect.Add_Click({ Invoke-Ui {
     $action = if ($script:configuration.Enabled) { 'off' } else { 'on' }
     Start-Command @($action)
 } })
-$ui.RefreshRoutes.Add_Click({ Invoke-Ui { Start-Command @('refresh') } })
+$ui.RefreshRoutes.Add_Click({ Invoke-Ui { Start-Command @('refresh-quick') } })
+$ui.RefreshAllRoutes.Add_Click({ Invoke-Ui { Start-Command @('refresh') } })
+$ui.RecoverMonitor.Add_Click({ Invoke-Ui { Start-Command @('recover') } })
+$ui.ForceDnsRefresh.Add_Click({ Invoke-Ui { Start-Command @('refresh') } })
+$ui.ResetDns.Add_Click({ Invoke-Ui {
+    $confirmation=[Windows.MessageBox]::Show($window,(T 'AskResetDns'),(T 'Title'),'YesNo','Question','No')
+    if ($confirmation -eq 'Yes') { Start-Command @('reset-dns') }
+} })
 $ui.CommunitySave.Add_Click({ Invoke-Ui {
     $groups = @($script:CommunityCatalog.Keys | Where-Object { $script:communityCards[$_].Option.IsChecked })
     $selection = if ($groups.Count) { $groups -join ',' } else { 'none' }
@@ -447,6 +461,10 @@ $timer.Add_Tick({ Invoke-Ui {
                 'test' { $out }
                 'add' { $ui.Destination.Clear(); T 'Saved' }
                 'import' { T 'Imported' }
+                'refresh-quick' { T 'QuickRefreshed' }
+                'refresh' { T 'FullDnsRefreshed' }
+                'recover' { T 'RecoveryDone' }
+                'reset-dns' { T 'ResetDnsDone' }
                 default { T 'Saved' }
             }
         } else { $ui.Feedback.Text="$((T 'Failed')) $err" }
@@ -489,6 +507,10 @@ if ($SmokeTest) {
             try { $encoder.Save($file) } finally { $file.Dispose() }
         }
         if (-not $Setup) {
+            if (-not $ui.RecoveryTab.Header -or -not $ui.RecoveryDnsInfo.Text -or
+                -not $ui.RecoverMonitor.Content -or -not $ui.ResetDns.Content -or -not $ui.ForceDnsRefresh.Content) {
+                throw 'The localized Recovery controls are incomplete.'
+            }
             if ($script:communityCards.Count -ne 6 -or -not $script:communityCards['hosted'].Option.Content) {
                 throw 'Community categories are missing from the localized desktop.'
             }

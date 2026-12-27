@@ -204,7 +204,10 @@ function Invoke-UserAction([string[]]$Tokens) {
         'doctor' { Show-Doctor; return }
         'worker' { Start-NetworkMonitor; return }
         'refresh-internal' { Invoke-DnsRefresh $false; return }
+        'refresh-quick' { Invoke-DnsRefresh $false -Quick; return }
         'refresh' { Invoke-DnsRefresh $true; return }
+        'recover' { Invoke-Recovery; return }
+        'reset-dns' { Invoke-Recovery -Reset; return }
         'restore' { & (Join-Path $Root 'Lifecycle.ps1') -Action Restore; return }
         'startup' {
             if ($value -notin 'on','off') { throw 'Use wgdirect startup on or wgdirect startup off.' }
@@ -223,7 +226,7 @@ function Invoke-UserAction([string[]]$Tokens) {
             }
         }
         { $_ -in 'on','off' } {}
-        default { throw 'Commands: list, add, remove, enable, disable, import, export, community, community-set, community-refresh, on, off, refresh, status, test, doctor, startup, interval, dns, www, restore.' }
+        default { throw 'Commands: list, add, remove, enable, disable, import, export, community, community-set, community-refresh, on, off, refresh-quick, refresh, recover, reset-dns, status, test, doctor, startup, interval, dns, www, restore.' }
     }
     $refresh = Invoke-Locked {
         $configuration = Read-Json $ConfigPath

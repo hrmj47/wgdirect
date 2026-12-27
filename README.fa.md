@@ -4,6 +4,10 @@
 
 [English](README.md) · [دانلود نسخه ویندوز x64](https://github.com/hrmj47/wgdirect/releases/latest)
 
+![نمای فارسی فهرست مقصدها در WGDirect با داده نمونه](docs/media/wgdirect-fa.png)
+
+[راهنمای افزودن و آزمایش نخستین مسیر مستقیم در ویندوز](docs/split-tunneling-windows.fa.md)
+
 با WGDirect می‌توانید مقصدهای مشخصی را از شبکه فیزیکی عبور دهید، در حالی که تونل کامل برنامه رسمی WireGuard وصل است. برنامه به فارسی و انگلیسی در دسترس است و چیدمان فارسی راست‌به‌چپ است.
 
 ## نصب و راه‌اندازی

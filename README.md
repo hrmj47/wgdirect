@@ -1,8 +1,12 @@
-# WireGuard Direct Manager
+# WGDirect · WireGuard split tunneling for Windows
 
 [فارسی](README.fa.md) · [Download for Windows x64](https://github.com/hrmj47/wgdirect/releases/latest)
 
-WGDirect is a Windows desktop utility for sending selected destinations through your physical network while an official WireGuard full tunnel is connected. The interface is available in English and Persian, with right-to-left layout for Persian.
+Keep the official WireGuard tunnel connected while selected domains, IP addresses, and subnets use your regular Wi-Fi or Ethernet connection. WGDirect manages the Windows routes for you and offers English and Persian interfaces.
+
+![WGDirect demo showing destination rules and recovery controls using sample data](docs/media/wgdirect-demo.gif)
+
+**Start here** · [Download the Windows installer](https://github.com/hrmj47/wgdirect/releases/latest) · [Set up and verify your first direct route](docs/split-tunneling-windows.md)
 
 ## Set up
 
